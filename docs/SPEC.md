@@ -57,6 +57,8 @@ The service never depends on the extension. If the extension is missing or broke
 - Takes **exclusive control** of each selected mouse (`EVIOCGRAB`) and creates **one uinput virtual mouse per real mouse** that copies the real mouse's buttons and axes.
   - The virtual device is named `Buttery-Smooth: <real name>` and copies the real mouse's bus type, vendor, product and version IDs, so libinput quirks and hwdb entries still match.
 - Each real mouse has its own independent scroll state (see §11, several mice).
+- A mouse is grabbed only when none of its buttons is held (checked with `EVIOCGKEY`), so GNOME never sees a press without its release. Until then its events go straight to GNOME and the service retries after each event batch.
+- On release (shutdown, deselection, unplug) the real mouse is ungrabbed first, then the virtual mouse is destroyed.
 - **Idle:** every event is forwarded untouched, so the mouse feels unchanged.
 - **Scroll mode:** relative motion (`REL_X/REL_Y`) is *not* forwarded, which freezes the cursor. Motion goes into the offset instead. The virtual device also advertises and emits `REL_WHEEL`, `REL_WHEEL_HI_RES`, `REL_HWHEEL` and `REL_HWHEEL_HI_RES`.
 - Only mouse interfaces are grabbed. Keyboards, including keyboard interfaces on gaming mice, are never opened.
@@ -334,6 +336,7 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
    - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run] [--list-devices] [-v]`.
    - Config comes from `--config` (default: `config/default.toml` in the repo) and is reloaded on `SIGHUP`. `--device` overrides the config's `devices` list.
    - `--dry-run` reads and logs events, state changes and computed velocities without grabbing or emitting anything.
+   - `--passthrough` grabs the mouse and forwards every event untouched (the feature is treated as disabled), to check that the virtual mouse feels identical to the real one.
    - D-Bus, polkit, the system account, udev rules, logind and "Only with Ctrl held" come in later phases.
 2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching.
 3. **Settings app**.

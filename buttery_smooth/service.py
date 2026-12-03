@@ -16,6 +16,7 @@ import signal
 import socket
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from . import vdev
@@ -41,15 +42,31 @@ def event_name(etype: int, code: int) -> str:
 
 
 class Mouse:
-    """One real mouse: its device, engine, emission timer and (later) virtual twin."""
+    """One real mouse: its device, engine, emission timer and virtual twin."""
 
-    def __init__(self, info: MouseInfo, cfg: Config):
+    def __init__(self, info: MouseInfo, cfg: Config, grab: bool):
         from evdev import InputDevice
         self.info = info
         self.device = InputDevice(info.devnode)
+        self.uinput = None
+        self.grabbed = False
+        self.waiting_logged = False
+        try:
+            if grab:
+                # Create the twin before grabbing: if this fails, nothing is grabbed.
+                self.uinput = vdev.create_virtual(self.device)
+                # UInput keeps a reader open on its own device; we never read it.
+                if self.uinput.device is not None:
+                    self.uinput.device.close()
+                    self.uinput.device = None
+            self.timer = os.timerfd_create(time.CLOCK_MONOTONIC,
+                                           flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+        except BaseException:
+            if self.uinput is not None:
+                self.uinput.close()
+            self.device.close()
+            raise
         self.engine = Engine(cfg)
-        self.timer = os.timerfd_create(time.CLOCK_MONOTONIC,
-                                       flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
         self.timer_armed = False
         # Velocity log accumulators.
         self.ticks = 0
@@ -66,23 +83,53 @@ class Mouse:
         os.timerfd_settime(self.timer, initial=0, interval=0)
         self.timer_armed = False
 
+    def try_grab(self) -> bool:
+        """Grab once no button is held, so GNOME never sees a press without its release."""
+        if self.device.active_keys():
+            return False
+        # Events already queued were seen by GNOME too; don't forward them twice.
+        while vdev.read_events(self.device.fd):
+            pass
+        self.device.grab()
+        self.grabbed = True
+        return True
+
+    def write(self, events: list) -> None:
+        if self.uinput is not None and self.grabbed:
+            vdev.write_events(self.uinput.fd, events)
+
+    def _ungrab(self) -> None:
+        if self.grabbed:
+            self.grabbed = False
+            self.device.ungrab()
+
+    def _destroy_virtual(self) -> None:
+        if self.uinput is not None:
+            ui, self.uinput = self.uinput, None
+            ui.close()
+
     def close(self) -> None:
-        for step in (self.engine.stop, lambda: os.close(self.timer), self.device.close):
+        # Order matters: give the real mouse back to GNOME first, then remove the twin.
+        steps = (self.engine.stop, self._ungrab, self._destroy_virtual,
+                 lambda: os.close(self.timer), self.device.close)
+        for step in steps:
             try:
                 step()
             except Exception as e:  # keep releasing the rest
-                log.warning("%s: cleanup step failed: %s", self.info.devnode, e)
+                if not (isinstance(e, OSError) and vdev.is_gone(e)):
+                    log.warning("%s: cleanup step failed: %s", self.info.devnode, e)
 
 
 class Service:
     def __init__(self, cfg: Config, config_path: Path | None, device_override: str | None,
-                 dry_run: bool, timeout: float | None):
-        if not dry_run:
-            raise NotImplementedError("only --dry-run is available in this step")
+                 dry_run: bool, timeout: float | None, passthrough: bool = False):
+        if not dry_run and not passthrough:
+            raise NotImplementedError("scroll mode arrives in step 3: use --dry-run or --passthrough")
         self.cfg = cfg
         self.config_path = config_path
         self.device_override = device_override
         self.dry_run = dry_run
+        self.passthrough = passthrough and not dry_run
         self.timeout = timeout
         self.mice: dict[str, Mouse] = {}
         self.sel = selectors.DefaultSelector()
@@ -98,14 +145,31 @@ class Service:
     def _wanted(self, info: MouseInfo) -> bool:
         return info.skip_reason is None and matches(self.selectors_list, info)
 
+    def _engine_cfg(self) -> Config:
+        # --passthrough: the feature is off, so the engine forwards everything untouched.
+        return replace(self.cfg, enabled=False) if self.passthrough else self.cfg
+
     def _add_mouse(self, info: MouseInfo) -> None:
         if info.devnode in self.mice:
             return
-        mouse = Mouse(info, self.cfg)
+        mouse = Mouse(info, self._engine_cfg(), grab=not self.dry_run)
         self.mice[info.devnode] = mouse
         self.sel.register(mouse.device.fd, selectors.EVENT_READ, lambda m=mouse: self._on_mouse(m))
         self.sel.register(mouse.timer, selectors.EVENT_READ, lambda m=mouse: self._on_timer(m))
-        log.info("watching %s (dry run: not grabbed)", info.describe())
+        if self.dry_run:
+            log.info("watching %s (dry run: not grabbed)", info.describe())
+        else:
+            self._try_grab(mouse)
+
+    def _try_grab(self, mouse: Mouse) -> None:
+        if mouse.try_grab():
+            log.info("grabbed %s -> virtual %r%s", mouse.info.describe(),
+                     vdev.virtual_name(mouse.info.name),
+                     " (passthrough: forwarding everything)" if self.passthrough else "")
+        elif not mouse.waiting_logged:
+            mouse.waiting_logged = True
+            log.info("%s: a button is held; will grab once all buttons are released",
+                     mouse.info.devnode)
 
     def _remove_mouse(self, devnode: str, why: str) -> None:
         mouse = self.mice.pop(devnode, None)
@@ -133,14 +197,18 @@ class Service:
     def _on_mouse(self, mouse: Mouse) -> None:
         try:
             events = vdev.read_events(mouse.device.fd)
+            if not self.dry_run and not mouse.grabbed:
+                # Not grabbed yet: GNOME got these events directly. Retry the grab.
+                self._try_grab(mouse)
+                return
+            self._log_input(mouse, events)
+            out = mouse.engine.process(events)
+            mouse.write(out)  # dry run: computed but never written
         except OSError as e:
             if vdev.is_gone(e):
                 self._remove_mouse(mouse.info.devnode, "unplugged")
                 return
             raise
-        if self.dry_run:
-            self._log_input(mouse, events)
-        mouse.engine.process(events)  # dry run: computed but never written
         self._report_changes(mouse)
 
     def _on_timer(self, mouse: Mouse) -> None:
@@ -149,6 +217,7 @@ class Service:
         except BlockingIOError:
             return
         out = mouse.engine.tick(expirations)
+        mouse.write(out)
         for etype, code, value in out:
             if etype == EV_REL:
                 mouse.sent[_SENT_INDEX[code]] += value
@@ -172,10 +241,12 @@ class Service:
     # ---- logging ----------------------------------------------------------
 
     def _log_input(self, mouse: Mouse, events) -> None:
+        if not (self.dry_run or self.trace):
+            return  # hot path: nothing to log
         for etype, code, value in events:
             if etype == EV_SYN:
                 continue
-            if etype == EV_KEY or (etype == EV_REL and code in WHEEL_CODES):
+            if self.dry_run and (etype == EV_KEY or (etype == EV_REL and code in WHEEL_CODES)):
                 log.info("input %s %s=%d", mouse.info.devnode, event_name(etype, code), value)
             elif self.trace:
                 log.debug("input %s %s=%d", mouse.info.devnode, event_name(etype, code), value)
@@ -205,7 +276,7 @@ class Service:
             log.warning("config: %s", w)
         self.cfg = cfg
         for mouse in self.mice.values():
-            mouse.engine.set_config(cfg)
+            mouse.engine.set_config(self._engine_cfg())
             self._report_changes(mouse)
         self._sync_devices(context)
         log.info("SIGHUP: reloaded %s", self.config_path)

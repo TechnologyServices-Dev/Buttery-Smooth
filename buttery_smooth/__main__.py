@@ -27,6 +27,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="exit automatically after this many seconds")
     p.add_argument("--dry-run", action="store_true",
                    help="read and log events and velocities; never grab or emit anything")
+    p.add_argument("--passthrough", action="store_true",
+                   help="grab the mouse and forward every event untouched (no autoscroll); "
+                        "for checking that the virtual mouse feels identical")
     p.add_argument("--list-devices", action="store_true",
                    help="list the mice udev knows about, and which would be used; no sudo needed")
     p.add_argument("-v", "--verbose", action="store_true", help="also log every motion event")
@@ -86,7 +89,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from .service import Service
     try:
-        service = Service(cfg, path, args.device, args.dry_run, args.timeout)
+        service = Service(cfg, path, args.device, args.dry_run, args.timeout,
+                          passthrough=args.passthrough)
         return service.run()
     except NotImplementedError as e:
         logging.error("%s", e)
