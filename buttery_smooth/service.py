@@ -31,7 +31,7 @@ from .state import Change
 
 log = logging.getLogger("buttery_smooth")
 
-VELOCITY_LOG_HZ = 10  # dry-run/verbose: how often to log velocity while scrolling
+VELOCITY_LOG_HZ = 10  # dry run or -v: how often to log velocity while scrolling
 _SENT_INDEX = {REL_WHEEL_HI_RES: 0, REL_WHEEL: 1, REL_HWHEEL_HI_RES: 2, REL_HWHEEL: 3}
 
 
@@ -122,9 +122,8 @@ class Mouse:
 
 class Service:
     def __init__(self, cfg: Config, config_path: Path | None, device_override: str | None,
-                 dry_run: bool, timeout: float | None, passthrough: bool = False):
-        if not dry_run and not passthrough:
-            raise NotImplementedError("scroll mode arrives in step 3: use --dry-run or --passthrough")
+                 dry_run: bool, timeout: float | None, passthrough: bool = False,
+                 verbose: int = 0):
         self.cfg = cfg
         self.config_path = config_path
         self.device_override = device_override
@@ -134,7 +133,8 @@ class Service:
         self.mice: dict[str, Mouse] = {}
         self.sel = selectors.DefaultSelector()
         self.quit = False
-        self.trace = log.isEnabledFor(logging.DEBUG)
+        self.show_velocity = dry_run or verbose >= 1   # ~10 lines/s while scrolling
+        self.trace = verbose >= 2                      # every input event
 
     # ---- device selection -------------------------------------------------
 
@@ -163,9 +163,14 @@ class Service:
 
     def _try_grab(self, mouse: Mouse) -> None:
         if mouse.try_grab():
-            log.info("grabbed %s -> virtual %r%s", mouse.info.describe(),
-                     vdev.virtual_name(mouse.info.name),
-                     " (passthrough: forwarding everything)" if self.passthrough else "")
+            if self.passthrough:
+                mode = "passthrough: forwarding everything"
+            elif not self.cfg.enabled:
+                mode = "autoscroll disabled in config: forwarding everything"
+            else:
+                mode = f"autoscroll: {self.cfg.activation}, {self.cfg.rate_hz} Hz"
+            log.info("grabbed %s -> virtual %r (%s)", mouse.info.describe(),
+                     vdev.virtual_name(mouse.info.name), mode)
         elif not mouse.waiting_logged:
             mouse.waiting_logged = True
             log.info("%s: a button is held; will grab once all buttons are released",
@@ -217,7 +222,15 @@ class Service:
         except BlockingIOError:
             return
         out = mouse.engine.tick(expirations)
-        mouse.write(out)
+        try:
+            mouse.write(out)
+        except OSError as e:
+            if vdev.is_gone(e):
+                self._remove_mouse(mouse.info.devnode, "virtual device gone")
+                return
+            raise
+        if not self.show_velocity:
+            return
         for etype, code, value in out:
             if etype == EV_REL:
                 mouse.sent[_SENT_INDEX[code]] += value

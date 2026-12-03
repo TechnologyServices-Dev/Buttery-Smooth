@@ -333,7 +333,8 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
 ## 10. Phases
 
 1. **Service prototype**: CLI + config, no GUI. Tune the feel and defaults, and measure against the resource budget (§4.11). During development it can run with `sudo` before the account, udev rules and policy files exist.
-   - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run] [--list-devices] [-v]`.
+   - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run | --passthrough] [--list-devices] [-v | -vv]`.
+   - Logging: state changes by default; `-v` adds offset/velocity lines (~10 per second while scrolling, always on in dry run); `-vv` adds every input event.
    - Config comes from `--config` (default: `config/default.toml` in the repo) and is reloaded on `SIGHUP`. `--device` overrides the config's `devices` list.
    - `--dry-run` reads and logs events, state changes and computed velocities without grabbing or emitting anything.
    - `--passthrough` grabs the mouse and forwards every event untouched (the feature is treated as disabled), to check that the virtual mouse feels identical to the real one.

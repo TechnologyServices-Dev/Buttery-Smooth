@@ -32,7 +32,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         "for checking that the virtual mouse feels identical")
     p.add_argument("--list-devices", action="store_true",
                    help="list the mice udev knows about, and which would be used; no sudo needed")
-    p.add_argument("-v", "--verbose", action="store_true", help="also log every motion event")
+    p.add_argument("-v", "--verbose", action="count", default=0,
+                   help="-v: log offset and velocity while scrolling (~10 lines/s); "
+                        "-vv: also log every input event")
     args = p.parse_args(argv)
     if args.timeout is not None and args.timeout <= 0:
         p.error("--timeout must be a positive number of seconds")
@@ -74,7 +76,7 @@ def list_devices(cfg: Config, device_override: str | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
         format="%(asctime)s.%(msecs)03d %(levelname)-7s %(message)s",
         datefmt="%H:%M:%S",
     )
@@ -90,11 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     from .service import Service
     try:
         service = Service(cfg, path, args.device, args.dry_run, args.timeout,
-                          passthrough=args.passthrough)
+                          passthrough=args.passthrough, verbose=args.verbose)
         return service.run()
-    except NotImplementedError as e:
-        logging.error("%s", e)
-        return 2
     except PermissionError as e:
         logging.error("%s: permission denied; run with sudo", e.filename or e)
         return 1
