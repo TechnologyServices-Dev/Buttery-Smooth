@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Buttery-Smooth default config (spec §4.8). Phase 1: pass with --config, reload with SIGHUP.
+
+enabled = true
+activation = "toggle"          # toggle | hold | both
+pass_through_with_ctrl = false # not implemented yet
+rate_hz = 120                  # 60–500
+sensitivity = 1.0
+move_threshold = 15            # "both" mode: farther than this while held = momentary
+axis_snap = false
+link_axes = true               # true: [vertical] applies to both axes
+devices = []                   # empty = all mice; otherwise names, /dev/input/eventN or vvvv:pppp
+
+[vertical]
+enabled = true
+invert = false
+dead_zone = 10
+range = 300
+max_speed = 40.0
+exponent = 2.0
+
+[horizontal]
+enabled = true
+invert = false
+dead_zone = 10
+range = 300
+max_speed = 40.0
+exponent = 2.0
