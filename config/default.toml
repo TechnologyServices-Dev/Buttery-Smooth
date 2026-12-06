@@ -16,13 +16,13 @@ enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 40.0
-exponent = 2.0
+max_speed = 300.0
+exponent = 3.0
 
 [horizontal]
 enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 40.0
-exponent = 2.0
+max_speed = 300.0
+exponent = 3.0

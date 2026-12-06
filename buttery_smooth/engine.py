@@ -25,7 +25,7 @@ from . import curve
 from .codes import (
     BTN_MIDDLE, EV_KEY, EV_MSC, EV_REL, EV_SYN, MSC_SCAN, REL_HWHEEL,
     REL_HWHEEL_HI_RES, REL_WHEEL, REL_WHEEL_HI_RES, REL_X, REL_Y, SYN_DROPPED,
-    SYN_REPORT, WHEEL_CODES,
+    SYN_REPORT, WHEEL_CODES, REL_NAMES, key_name,
 )
 from .config import Config
 from .emitter import AxisEmitter
@@ -48,7 +48,8 @@ class Engine:
         self._pressed: set[int] = set()   # buttons whose press was forwarded
         self._frame: list[Event] = []
         self._dropping = False            # after SYN_DROPPED, until next SYN_REPORT
-        self.changes: list[Change] = []   # state changes since the caller last cleared it
+        # State changes since the caller last cleared it, each with a human-readable reason.
+        self.changes: list[tuple[Change, str]] = []
 
     # ---- public API -------------------------------------------------------
 
@@ -102,25 +103,25 @@ class Engine:
         """Current (hwheel, wheel) velocity in notches/s with REL_* signs."""
         return curve.wheel_velocities(self.offset_x, self.offset_y, self.cfg)
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "stopped") -> None:
         """End scroll mode from outside (disable, reload, unplug, shutdown)."""
-        self._note(self.state.stop())
+        self._note(self.state.stop(), reason)
 
     def set_config(self, cfg: Config) -> None:
-        self.stop()
+        self.stop("config reloaded")
         self.cfg = cfg
         self.state.activation = cfg.activation
         self.state.move_threshold = cfg.move_threshold
 
     # ---- internals --------------------------------------------------------
 
-    def _note(self, change: Change | None) -> None:
+    def _note(self, change: Change | None, reason: str) -> None:
         if change is Change.STARTED:
             self.offset_x = self.offset_y = 0.0
             self.h_emit.reset()
             self.v_emit.reset()
         if change is not None:
-            self.changes.append(change)
+            self.changes.append((change, reason))
 
     def _process_frame(self, frame: list[Event], out: list[Event]) -> None:
         enabled = self.cfg.enabled
@@ -135,16 +136,18 @@ class Engine:
             if etype == EV_KEY:
                 if value == 1:  # press
                     if enabled and code == BTN_MIDDLE:
-                        self._note(self.state.middle_press())
+                        self._note(self.state.middle_press(), "middle press")
                         continue
                     if enabled and self.active:
-                        self._note(self.state.other_button_press())
+                        self._note(self.state.other_button_press(),
+                                   f"{key_name(code)} pressed")
                         continue
                     self._pressed.add(code)
                 else:  # release (0) or autorepeat (2)
                     if code not in self._pressed:
                         if enabled and code == BTN_MIDDLE and value == 0:
-                            self._note(self.state.middle_release())
+                            self._note(self.state.middle_release(),
+                                       f"middle released ({self.state.activation} mode)")
                         continue
                     if value == 0:
                         self._pressed.discard(code)
@@ -159,7 +162,8 @@ class Engine:
                         continue
                 elif code in WHEEL_CODES:
                     if self.active:
-                        self._note(self.state.wheel())
+                        self._note(self.state.wheel(),
+                                   f"real mouse wheel: {REL_NAMES.get(code, code)}={value}")
                         swallow_wheel = True
                     if swallow_wheel:
                         continue

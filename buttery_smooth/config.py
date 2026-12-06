@@ -26,8 +26,8 @@ class AxisConfig:
     invert: bool = False
     dead_zone: float = 10.0
     range: float = 300.0
-    max_speed: float = 40.0   # wheel notches per second
-    exponent: float = 2.0     # 0 = flat, 1 = linear, >1 = curved
+    max_speed: float = 300.0  # wheel notches per second
+    exponent: float = 3.0     # 0 = flat, 1 = linear, >1 = curved
 
     @property
     def limit(self) -> float:

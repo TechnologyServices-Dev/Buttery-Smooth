@@ -31,5 +31,19 @@ BTN_MIDDLE = 0x112
 BTN_SIDE = 0x113
 BTN_EXTRA = 0x114
 
+NAMES = {
+    BTN_LEFT: "BTN_LEFT", BTN_RIGHT: "BTN_RIGHT", BTN_MIDDLE: "BTN_MIDDLE",
+    BTN_SIDE: "BTN_SIDE", BTN_EXTRA: "BTN_EXTRA",
+}
+REL_NAMES = {
+    REL_WHEEL: "REL_WHEEL", REL_WHEEL_HI_RES: "REL_WHEEL_HI_RES",
+    REL_HWHEEL: "REL_HWHEEL", REL_HWHEEL_HI_RES: "REL_HWHEEL_HI_RES",
+}
+
+
+def key_name(code: int) -> str:
+    return NAMES.get(code, f"key {code:#x}")
+
+
 # One wheel notch in hi-res units (kernel convention).
 HI_RES_PER_NOTCH = 120

@@ -110,7 +110,7 @@ class Mouse:
 
     def close(self) -> None:
         # Order matters: give the real mouse back to GNOME first, then remove the twin.
-        steps = (self.engine.stop, self._ungrab, self._destroy_virtual,
+        steps = (lambda: self.engine.stop("mouse released"), self._ungrab, self._destroy_virtual,
                  lambda: os.close(self.timer), self.device.close)
         for step in steps:
             try:
@@ -240,11 +240,11 @@ class Service:
 
     def _report_changes(self, mouse: Mouse) -> None:
         engine = mouse.engine
-        for change in engine.changes:
+        for change, reason in engine.changes:
             if change is Change.STARTED:
                 log.info("scroll mode ON  (%s) %s", self.cfg.activation, mouse.info.devnode)
             else:
-                log.info("scroll mode OFF %s", mouse.info.devnode)
+                log.info("scroll mode OFF %s: %s", mouse.info.devnode, reason)
         engine.changes.clear()
         if engine.active and not mouse.timer_armed:
             mouse.arm_timer(self.cfg.rate_hz)

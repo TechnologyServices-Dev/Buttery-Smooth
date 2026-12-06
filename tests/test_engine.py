@@ -60,7 +60,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(e.active)
         self.assertEqual(e.process(release(BTN_MIDDLE)), [])
         self.assertTrue(e.active)
-        self.assertEqual(e.changes, [Change.STARTED])
+        self.assertEqual([c for c, _ in e.changes], [Change.STARTED])
         self.assertEqual(e.process(press(BTN_MIDDLE) + release(BTN_MIDDLE)), [])
         self.assertFalse(e.active)
 
@@ -190,8 +190,17 @@ class EngineTests(unittest.TestCase):
     def test_stop_and_changes(self):
         e = self.engine()
         e.process(press(BTN_MIDDLE))
-        e.stop()
-        self.assertEqual(e.changes, [Change.STARTED, Change.STOPPED])
+        e.stop("unplugged")
+        self.assertEqual(e.changes, [(Change.STARTED, "middle press"),
+                                     (Change.STOPPED, "unplugged")])
+
+    def test_exit_reasons_name_the_cause(self):
+        e = self.engine()
+        e.process(press(BTN_MIDDLE) + release(BTN_MIDDLE) + press(BTN_LEFT))
+        self.assertEqual(e.changes[-1], (Change.STOPPED, "BTN_LEFT pressed"))
+        e.process(release(BTN_LEFT) + press(BTN_MIDDLE) + release(BTN_MIDDLE) + wheel(-1))
+        self.assertEqual(e.changes[-1],
+                         (Change.STOPPED, "real mouse wheel: REL_WHEEL_HI_RES=-120"))
 
     def test_autorepeat_of_forwarded_key_passes(self):
         e = self.engine()
