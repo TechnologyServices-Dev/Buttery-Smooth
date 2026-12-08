@@ -102,6 +102,7 @@ Scroll mode turns off when:
 - the wheel (vertical or horizontal) of any mouse is turned, as on Windows (all wheel events in that event frame are swallowed);
 - `buttery-smooth disable` or `toggle` is run, or the feature is disabled in settings;
 - the active user changes (§4.9);
+- GNOME Shell opens its own UI that takes the pointer (Alt+Tab switcher, Activities overview, a top-bar menu, the lock screen). The extension reports this (`end`, §4.7.1), as Windows ends autoscroll on Alt+Tab. Otherwise that UI would receive the scroll events: the Alt+Tab switcher, for one, moves a step for every ~10 px and spins wildly;
 - the mouse that started scroll mode is unplugged or released. Unplugging any other mouse doesn't end it.
 
 (No Esc key: the service deliberately reads only mice, never keyboards.)
@@ -151,11 +152,14 @@ The service has two ways to turn the velocity into scrolling. It uses the extens
 The service only sends **velocity changes**. The extension does the emitting, in step with the display (§7).
 
 - **Output socket:** a Unix stream socket at `/run/buttery-smooth/output.sock` (mode `0666`).
+  - It is bound and put into listening state under a temporary name, then renamed into place. The extension finds it with inotify, so it must accept connections the moment it appears. The rename also replaces a stale socket left by a crash.
+  - If another service is already answering on the socket, the service refuses to start its output.
   - On every connection the service checks the peer's UID with `SO_PEERCRED`. It sends output only to connections of the **active user** (§4.9), and only to the most recent one if there are several.
   - Other connections stay open but receive nothing, so a background user's extension simply waits and needs no reconnect logic. The service re-checks every connection when the active user changes.
 - **Protocol:** UTF-8 lines ending in `\n`.
   - Service → extension: `hello 1` on connect (protocol version 1). Unknown lines are ignored, so the protocol can grow.
   - Extension → service: `output 1` (ready to scroll). Until then the connection doesn't count.
+  - Extension → service, afterwards: `end <reason>`. GNOME Shell UI took the pointer, so please end scroll mode (§4.4, §7). The service honours it only from the connection receiving the current scroll mode's output, logs the reason, and replies `stop` as usual. Unknown lines are ignored.
   - Then service → extension:
 
     | Line | Meaning |
@@ -325,7 +329,7 @@ The repo keeps its name. The extension now also does the smooth scrolling, not j
 **Connection**
 - Connects to the output socket (§4.7.1) with `Gio.SocketClient` and replies `output 1` to `hello 1`.
 - While the socket is missing, it watches `/run/buttery-smooth/` (or `/run`, until that exists) with `Gio.FileMonitor` (inotify) and connects when the socket appears. No polling, no timers.
-- If the connection drops, it acts as if it had received `stop` (§4.10), then watches again.
+- If the connection drops, it acts as if it had received `stop` (§4.10), then watches again. It also retries once after 1 s: if only the connection was dropped and the service is still running, the socket stays in place and makes no inotify event.
 
 **Smooth scrolling**
 - In `enable()` it creates one virtual pointer with `Clutter.get_default_backend().get_default_seat().create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE)`. In `disable()` it releases it.
@@ -340,6 +344,14 @@ The repo keeps its name. The extension now also does the smooth scrolling, not j
 - `stop` and a disconnect do the same as velocity 0 and also remove the marker.
 - Finger scrolling goes to the surface under the pointer. The cursor is frozen at the origin, so that is the window where scroll mode started.
 - Verified with a spike on GNOME 50 (headless shell plus a GTK4 probe): GTK received it as touchpad scrolling in pixel units; the amounts matched the requested px/s; steps were even every frame; there was no fling after stop.
+
+**GNOME Shell's own UI**
+- Mutter turns finger scrolling into discrete scroll steps (one per ~10 px) for Shell UI. The Alt+Tab switcher moves one item per step, the overview switches workspaces, and so on. So the extension must never scroll Shell UI.
+- Every Shell UI that takes the pointer goes through `Clutter.Stage.grab()` (`Main.pushModal` and friends), and there is no signal for it. The extension wraps `Clutter.Stage.prototype.grab` with the supported `InjectionManager` (removed in `disable()`).
+  - When a grab starts during scroll mode, the extension stops scrolling at once and sends `end GNOME Shell UI took the pointer (<actor type>)`. If `start` arrives while a grab is already active, it does the same.
+  - Until the next `start`, it ignores `v` lines that were already on their way.
+- Safety net: the frame handler sends nothing while `global.stage.get_grab_actor()` is set.
+- Verified headless: a stage grab mid-scroll produced `end` within a millisecond and 0 px of further scrolling, and so did a scroll mode started during a grab.
 
 **Marker**
 - On `start`: read the pointer position (`global.get_pointer()`) and add a non-reactive `St.Icon` to the top UI layer at that point. Because the cursor is frozen, that is exactly 0,0.
@@ -428,10 +440,12 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
 - ~~Behavior with several mice connected at once~~ → decided: one system-wide scroll mode that every mouse controls (§4.4); one virtual device per mouse.
 - Smooth output, to check on the desktop:
   - the 250 ms end-of-gesture delay (does any app still fling?);
-  - Firefox's elastic overscroll (rubber-banding) at the top and bottom of a page, because Firefox sees touchpad scrolling;
+  - Firefox's elastic overscroll at the top and bottom of a page, because Firefox sees touchpad scrolling. Observed: the page stretches past its end while you push and springs back when you stop. Only Firefox knows where the page ends, so the service can't prevent it; `apz.overscroll.enabled = false` in `about:config` turns it off;
+  - sideways scrolling at a page's left or right edge in browsers, which may count as a Back/Forward swipe (Firefox: `widget.disable-swipe-tracker`);
   - the default `max_speed` in px/s;
   - `PX_PER_NOTCH` for the wheel fallback;
-  - with mouse natural scrolling on, confirm that the extension's output is not flipped (§4.6).
+  - with mouse natural scrolling on, confirm that the extension's output is not flipped (§4.6);
+  - wheel fallback without the extension: Shell UI that takes the pointer (Alt+Tab, overview) also receives the wheel fallback's events, and nothing reports it. A known limit of the fallback.
 - Several GNOME sessions of the same user at once (rare): only the most recent connection gets output.
 - ~~Notched feel with hi-res wheel output~~ → decided: smooth output as finger scrolling through the GNOME Shell extension, with the wheel as fallback (§3, §4.7).
 - ~~Permission model for uinput~~ → decided: dedicated system account and a sandboxed system service; no user access to uinput (§4.3).

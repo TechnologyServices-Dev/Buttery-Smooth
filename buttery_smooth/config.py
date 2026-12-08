@@ -14,6 +14,7 @@ from pathlib import Path
 
 ACTIVATIONS = ("toggle", "hold", "both")
 RATE_MIN, RATE_MAX = 60, 500
+MAX_SPEED_LIMIT = 100_000  # px/s
 
 
 class ConfigError(ValueError):
@@ -26,7 +27,7 @@ class AxisConfig:
     invert: bool = False
     dead_zone: float = 10.0
     range: float = 300.0
-    max_speed: float = 300.0  # wheel notches per second
+    max_speed: float = 15000.0  # px/s (spec §4.5)
     exponent: float = 3.0     # 0 = flat, 1 = linear, >1 = curved
 
     @property
@@ -108,7 +109,7 @@ def _parse_axis(table: object, name: str) -> AxisConfig:
         invert=_bool(table, "invert", where, d.invert),
         dead_zone=_number(table, "dead_zone", where, d.dead_zone, 0, 10_000),
         range=_number(table, "range", where, d.range, 0, 100_000, lo_open=True),
-        max_speed=_number(table, "max_speed", where, d.max_speed, 0, 1_000),
+        max_speed=_number(table, "max_speed", where, d.max_speed, 0, MAX_SPEED_LIMIT),
         exponent=_number(table, "exponent", where, d.exponent, 0, 10),
     )
 

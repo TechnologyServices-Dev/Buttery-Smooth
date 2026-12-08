@@ -2,9 +2,14 @@
 """The service's event loop (spec §4.2, §4.7, §4.11).
 
 Single-threaded and event-driven: one epoll selector watches every mouse,
-each mouse's emission timer (a timerfd that is armed only while scroll mode
-is on), the udev hotplug monitor and a signal wake-up socket. When the mouse
-is still, nothing wakes the process.
+the output socket and its connections, two timerfds (the wheel-fallback
+emission timer and the one-shot velocity-send timer, each armed only when
+needed), the udev hotplug monitor and a signal wake-up socket. When the
+mouse is still, nothing wakes the process.
+
+There is one scroll mode for the whole system (spec §4.4). When it starts,
+the output is chosen: the GNOME Shell extension if one is connected for
+the allowed user, else the wheel fallback through the owner mouse's twin.
 """
 
 from __future__ import annotations
@@ -27,12 +32,18 @@ from .codes import (
 from .config import Config, ConfigError, load
 from .devices import HotplugMonitor, MouseInfo, matches, scan
 from .engine import Engine
+from .output import (
+    Client, OutputServer, VelocityThrottle, parse_end, start_line, stop_line, velocity_line,
+)
 from .state import Change
 
 log = logging.getLogger("buttery_smooth")
 
 VELOCITY_LOG_HZ = 10  # dry run or -v: how often to log velocity while scrolling
 _SENT_INDEX = {REL_WHEEL_HI_RES: 0, REL_WHEEL: 1, REL_HWHEEL_HI_RES: 2, REL_HWHEEL: 3}
+
+EXTENSION = "extension"
+WHEEL = "wheel"
 
 
 def event_name(etype: int, code: int) -> str:
@@ -41,10 +52,28 @@ def event_name(etype: int, code: int) -> str:
     return names[0] if isinstance(names, (list, tuple)) else names
 
 
-class Mouse:
-    """One real mouse: its device, engine, emission timer and virtual twin."""
+def new_timer() -> int:
+    return os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
 
-    def __init__(self, info: MouseInfo, cfg: Config, grab: bool):
+
+def read_timer(fd: int) -> int:
+    try:
+        return int.from_bytes(os.read(fd, 8), sys.byteorder)
+    except BlockingIOError:
+        return 0
+
+
+def output_uid() -> int:
+    """The user whose extension may receive output. Phase 1 runs under sudo,
+    so that's the user who ran sudo (spec §4.7.1)."""
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    return int(sudo_uid) if sudo_uid.isdigit() else os.getuid()
+
+
+class Mouse:
+    """One real mouse: its device and its virtual twin."""
+
+    def __init__(self, info: MouseInfo, grab: bool):
         from evdev import InputDevice
         self.info = info
         self.device = InputDevice(info.devnode)
@@ -59,29 +88,9 @@ class Mouse:
                 if self.uinput.device is not None:
                     self.uinput.device.close()
                     self.uinput.device = None
-            self.timer = os.timerfd_create(time.CLOCK_MONOTONIC,
-                                           flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
         except BaseException:
-            if self.uinput is not None:
-                self.uinput.close()
             self.device.close()
             raise
-        self.engine = Engine(cfg)
-        self.timer_armed = False
-        # Velocity log accumulators.
-        self.ticks = 0
-        self.sent = [0, 0, 0, 0]  # wheel hi-res, wheel notches, hwheel hi-res, hwheel notches
-
-    def arm_timer(self, rate_hz: int) -> None:
-        period = 1.0 / rate_hz
-        os.timerfd_settime(self.timer, initial=period, interval=period)
-        self.timer_armed = True
-        self.ticks = 0
-        self.sent = [0, 0, 0, 0]
-
-    def disarm_timer(self) -> None:
-        os.timerfd_settime(self.timer, initial=0, interval=0)
-        self.timer_armed = False
 
     def try_grab(self) -> bool:
         """Grab once no button is held, so GNOME never sees a press without its release."""
@@ -95,7 +104,7 @@ class Mouse:
         return True
 
     def write(self, events: list) -> None:
-        if self.uinput is not None and self.grabbed:
+        if events and self.uinput is not None and self.grabbed:
             vdev.write_events(self.uinput.fd, events)
 
     def _ungrab(self) -> None:
@@ -110,9 +119,7 @@ class Mouse:
 
     def close(self) -> None:
         # Order matters: give the real mouse back to GNOME first, then remove the twin.
-        steps = (lambda: self.engine.stop("mouse released"), self._ungrab, self._destroy_virtual,
-                 lambda: os.close(self.timer), self.device.close)
-        for step in steps:
+        for step in (self._ungrab, self._destroy_virtual, self.device.close):
             try:
                 step()
             except Exception as e:  # keep releasing the rest
@@ -123,18 +130,32 @@ class Mouse:
 class Service:
     def __init__(self, cfg: Config, config_path: Path | None, device_override: str | None,
                  dry_run: bool, timeout: float | None, passthrough: bool = False,
-                 verbose: int = 0):
+                 verbose: int = 0, wheel_only: bool = False):
         self.cfg = cfg
         self.config_path = config_path
         self.device_override = device_override
         self.dry_run = dry_run
         self.passthrough = passthrough and not dry_run
+        self.wheel_only = wheel_only
         self.timeout = timeout
         self.mice: dict[str, Mouse] = {}
         self.sel = selectors.DefaultSelector()
         self.quit = False
         self.show_velocity = dry_run or verbose >= 1   # ~10 lines/s while scrolling
         self.trace = verbose >= 2                      # every input event
+
+        self.engine = Engine(self._engine_cfg())
+        self.server: OutputServer | None = None
+        self.mode: str | None = None          # output of the current scroll mode
+        self.out_client: Client | None = None
+        self.throttle = VelocityThrottle(1.0 / cfg.rate_hz)
+        self.wheel_timer = -1
+        self.push_timer = -1
+        self.push_armed = False
+        # Velocity log state.
+        self.ticks = 0
+        self.sent = [0, 0, 0, 0]  # wheel hi-res, wheel notches, hwheel hi-res, hwheel notches
+        self.last_vlog = 0.0
 
     # ---- device selection -------------------------------------------------
 
@@ -152,25 +173,27 @@ class Service:
     def _add_mouse(self, info: MouseInfo) -> None:
         if info.devnode in self.mice:
             return
-        mouse = Mouse(info, self._engine_cfg(), grab=not self.dry_run)
+        mouse = Mouse(info, grab=not self.dry_run)
         self.mice[info.devnode] = mouse
         self.sel.register(mouse.device.fd, selectors.EVENT_READ, lambda m=mouse: self._on_mouse(m))
-        self.sel.register(mouse.timer, selectors.EVENT_READ, lambda m=mouse: self._on_timer(m))
         if self.dry_run:
             log.info("watching %s (dry run: not grabbed)", info.describe())
         else:
             self._try_grab(mouse)
 
+    def _mode_text(self) -> str:
+        if self.passthrough:
+            return "passthrough: forwarding everything"
+        if not self.cfg.enabled:
+            return "autoscroll disabled in config: forwarding everything"
+        out = (f"wheel {self.cfg.rate_hz} Hz" if self.server is None
+               else f"extension if connected, else wheel {self.cfg.rate_hz} Hz")
+        return f"autoscroll: {self.cfg.activation}, output: {out}"
+
     def _try_grab(self, mouse: Mouse) -> None:
         if mouse.try_grab():
-            if self.passthrough:
-                mode = "passthrough: forwarding everything"
-            elif not self.cfg.enabled:
-                mode = "autoscroll disabled in config: forwarding everything"
-            else:
-                mode = f"autoscroll: {self.cfg.activation}, {self.cfg.rate_hz} Hz"
             log.info("grabbed %s -> virtual %r (%s)", mouse.info.describe(),
-                     vdev.virtual_name(mouse.info.name), mode)
+                     vdev.virtual_name(mouse.info.name), self._mode_text())
         elif not mouse.waiting_logged:
             mouse.waiting_logged = True
             log.info("%s: a button is held; will grab once all buttons are released",
@@ -180,13 +203,14 @@ class Service:
         mouse = self.mice.pop(devnode, None)
         if mouse is None:
             return
-        for fd in (mouse.device.fd, mouse.timer):
-            try:
-                self.sel.unregister(fd)
-            except (KeyError, ValueError):
-                pass
+        try:
+            self.sel.unregister(mouse.device.fd)
+        except (KeyError, ValueError):
+            pass
+        # Ends scroll mode only if this mouse started it.
+        self.engine.remove_source(devnode, f"{devnode} {why}")
+        self._report_changes()
         mouse.close()
-        self._report_changes(mouse)
         log.info("released %s (%s)", mouse.info.describe(), why)
 
     def _sync_devices(self, context) -> None:
@@ -197,9 +221,10 @@ class Service:
         for info in wanted.values():
             self._add_mouse(info)
 
-    # ---- event handlers ---------------------------------------------------
+    # ---- input ------------------------------------------------------------
 
     def _on_mouse(self, mouse: Mouse) -> None:
+        devnode = mouse.info.devnode
         try:
             events = vdev.read_events(mouse.device.fd)
             if not self.dry_run and not mouse.grabbed:
@@ -207,49 +232,130 @@ class Service:
                 self._try_grab(mouse)
                 return
             self._log_input(mouse, events)
-            out = mouse.engine.process(events)
+            out = self.engine.process(devnode, events)
             mouse.write(out)  # dry run: computed but never written
         except OSError as e:
             if vdev.is_gone(e):
-                self._remove_mouse(mouse.info.devnode, "unplugged")
+                self._remove_mouse(devnode, "unplugged")
                 return
             raise
-        self._report_changes(mouse)
+        self._report_changes()
+        if self.mode == EXTENSION:
+            self._push_velocity()
 
-    def _on_timer(self, mouse: Mouse) -> None:
-        try:
-            expirations = int.from_bytes(os.read(mouse.timer, 8), sys.byteorder)
-        except BlockingIOError:
+    # ---- scroll mode and output -------------------------------------------
+
+    def _report_changes(self) -> None:
+        for ch in self.engine.changes:
+            if ch.change is Change.STARTED:
+                self._begin_output()
+                log.info("scroll mode ON  (%s) %s -> %s", self.cfg.activation, ch.src,
+                         f"extension: {self.out_client}" if self.mode == EXTENSION
+                         else "wheel fallback")
+            else:
+                self._end_output()
+                log.info("scroll mode OFF: %s", ch.reason)
+        self.engine.changes.clear()
+
+    def _begin_output(self) -> None:
+        self.mode = WHEEL
+        client = self.server.target() if self.server is not None else None
+        if client is not None and self.server.send(client, start_line()):
+            self.mode = EXTENSION
+            self.out_client = client
+            self.throttle.reset()
+            self.last_vlog = 0.0
+        else:
+            self._arm_wheel()
+
+    def _end_output(self) -> None:
+        if self.mode == EXTENSION:
+            self._disarm_push()
+            client, self.out_client = self.out_client, None
+            self.mode = None
+            if client is not None:
+                self.server.send(client, stop_line())
+        elif self.mode == WHEEL:
+            self._disarm_wheel()
+        self.mode = None
+
+    def _on_output_lost(self, client: Client) -> None:
+        if self.mode == EXTENSION and client is self.out_client:
+            log.warning("lost the extension mid-scroll; switching to the wheel fallback")
+            self._disarm_push()
+            self.out_client = None
+            self.mode = WHEEL
+            self.engine.reset_emitters()
+            self._arm_wheel()
+
+    def _on_output_line(self, client: Client, line: str) -> None:
+        """A message from an extension. 'end <reason>': GNOME Shell opened UI
+        that takes the pointer (Alt+Tab, overview, menu, lock screen), so
+        scroll mode ends, as on Windows (spec §4.4)."""
+        reason = parse_end(line)
+        if reason is None or client is not self.out_client or not self.engine.active:
             return
-        out = mouse.engine.tick(expirations)
-        try:
-            mouse.write(out)
-        except OSError as e:
-            if vdev.is_gone(e):
-                self._remove_mouse(mouse.info.devnode, "virtual device gone")
-                return
-            raise
+        self.engine.stop(f"extension: {reason}")
+        self._report_changes()
+
+    def _push_velocity(self) -> None:
+        """Send the current velocity to the extension if it changed (spec §4.7.1)."""
+        if self.mode != EXTENSION:
+            return
+        now = time.monotonic()
+        value, wait = self.throttle.update(self.engine.velocity(), now)
+        if value is not None:
+            if not self.server.send(self.out_client, velocity_line(*value)):
+                return   # _on_output_lost already switched to the wheel fallback
+            if self.show_velocity and now - self.last_vlog >= 1.0 / VELOCITY_LOG_HZ:
+                self.last_vlog = now
+                log.info("scroll offset=(%+5.0f,%+5.0f)  v=(%+8.1f,%+8.1f) px/s -> extension",
+                         self.engine.offset_x, self.engine.offset_y, *value)
+        if wait is not None and not self.push_armed:
+            os.timerfd_settime(self.push_timer, initial=max(wait, 1e-6), interval=0)
+            self.push_armed = True
+
+    def _on_push_timer(self) -> None:
+        read_timer(self.push_timer)
+        self.push_armed = False
+        self._push_velocity()
+
+    def _disarm_push(self) -> None:
+        if self.push_armed:
+            os.timerfd_settime(self.push_timer, initial=0, interval=0)
+            self.push_armed = False
+
+    def _arm_wheel(self) -> None:
+        period = 1.0 / self.cfg.rate_hz
+        os.timerfd_settime(self.wheel_timer, initial=period, interval=period)
+        self.ticks = 0
+        self.sent = [0, 0, 0, 0]
+
+    def _disarm_wheel(self) -> None:
+        os.timerfd_settime(self.wheel_timer, initial=0, interval=0)
+
+    def _on_wheel_timer(self) -> None:
+        expirations = read_timer(self.wheel_timer)
+        if not expirations or self.mode != WHEEL:
+            return
+        out = self.engine.tick(expirations)
+        owner = self.mice.get(self.engine.owner)
+        if owner is not None:
+            try:
+                owner.write(out)
+            except OSError as e:
+                if vdev.is_gone(e):
+                    self._remove_mouse(owner.info.devnode, "virtual device gone")
+                    return
+                raise
         if not self.show_velocity:
             return
         for etype, code, value in out:
             if etype == EV_REL:
-                mouse.sent[_SENT_INDEX[code]] += value
-        mouse.ticks += 1
-        if mouse.ticks % max(1, self.cfg.rate_hz // VELOCITY_LOG_HZ) == 0:
-            self._log_velocity(mouse)
-
-    def _report_changes(self, mouse: Mouse) -> None:
-        engine = mouse.engine
-        for change, reason in engine.changes:
-            if change is Change.STARTED:
-                log.info("scroll mode ON  (%s) %s", self.cfg.activation, mouse.info.devnode)
-            else:
-                log.info("scroll mode OFF %s: %s", mouse.info.devnode, reason)
-        engine.changes.clear()
-        if engine.active and not mouse.timer_armed:
-            mouse.arm_timer(self.cfg.rate_hz)
-        elif not engine.active and mouse.timer_armed:
-            mouse.disarm_timer()
+                self.sent[_SENT_INDEX[code]] += value
+        self.ticks += 1
+        if self.ticks % max(1, self.cfg.rate_hz // VELOCITY_LOG_HZ) == 0:
+            self._log_wheel_velocity()
 
     # ---- logging ----------------------------------------------------------
 
@@ -264,15 +370,15 @@ class Service:
             elif self.trace:
                 log.debug("input %s %s=%d", mouse.info.devnode, event_name(etype, code), value)
 
-    def _log_velocity(self, mouse: Mouse) -> None:
-        e = mouse.engine
-        hwheel_v, wheel_v = e.velocities()
-        wh, wn, hh, hn = mouse.sent
-        log.info("scroll offset=(%+5.0f,%+5.0f)  v(wheel,hwheel)=(%+6.1f,%+6.1f) notches/s  "
+    def _log_wheel_velocity(self) -> None:
+        e = self.engine
+        vx, vy = e.velocity()
+        wh, wn, hh, hn = self.sent
+        log.info("scroll offset=(%+5.0f,%+5.0f)  v=(%+8.1f,%+8.1f) px/s  "
                  "%s(wheel,hwheel): hi-res=(%+d,%+d) notches=(%+d,%+d)",
-                 e.offset_x, e.offset_y, wheel_v, hwheel_v,
+                 e.offset_x, e.offset_y, vx, vy,
                  "would send" if self.dry_run else "sent", wh, hh, wn, hn)
-        mouse.sent = [0, 0, 0, 0]
+        self.sent = [0, 0, 0, 0]
 
     # ---- reload and signals -----------------------------------------------
 
@@ -288,13 +394,30 @@ class Service:
         for w in warnings:
             log.warning("config: %s", w)
         self.cfg = cfg
-        for mouse in self.mice.values():
-            mouse.engine.set_config(self._engine_cfg())
-            self._report_changes(mouse)
+        self.engine.set_config(self._engine_cfg())
+        self._report_changes()
+        self.throttle.interval = 1.0 / cfg.rate_hz
         self._sync_devices(context)
         log.info("SIGHUP: reloaded %s", self.config_path)
 
     # ---- main loop --------------------------------------------------------
+
+    def _open_output(self) -> None:
+        if self.dry_run or self.passthrough or self.wheel_only:
+            return
+        uid = output_uid()
+        server = OutputServer(self.sel, uid, self._on_output_lost, on_line=self._on_output_line)
+        try:
+            server.open()
+        except (OSError, RuntimeError) as e:
+            log.warning("extension output unavailable (%s); using the wheel fallback", e)
+            return
+        self.server = server
+        log.info("output socket %s: waiting for the GNOME Shell extension (uid %d)",
+                 server.path, uid)
+        if uid == 0:
+            log.warning("output socket only accepts uid 0 (not run through sudo?); "
+                        "the extension will get no output")
 
     def run(self) -> int:
         import pyudev
@@ -318,9 +441,14 @@ class Service:
 
         try:
             self.sel.register(wake_r, selectors.EVENT_READ, on_wake)
+            self.wheel_timer = new_timer()
+            self.sel.register(self.wheel_timer, selectors.EVENT_READ, self._on_wheel_timer)
+            self.push_timer = new_timer()
+            self.sel.register(self.push_timer, selectors.EVENT_READ, self._on_push_timer)
             monitor = HotplugMonitor(context)
             self.sel.register(monitor.fileno(), selectors.EVENT_READ,
                               lambda: self._on_hotplug(monitor))
+            self._open_output()
             self._sync_devices(context)
             if not self.mice:
                 log.error("no matching mouse found; see --list-devices")
@@ -345,14 +473,25 @@ class Service:
                     self.quit = True
             return 0
         finally:
-            for devnode in list(self.mice):
-                self._remove_mouse(devnode, "shutdown")
-            signal.set_wakeup_fd(old_wakeup)
-            for signum, handler in old_handlers.items():
-                signal.signal(signum, handler)
-            self.sel.close()
-            wake_r.close()
-            wake_w.close()
+            self._shutdown(old_wakeup, old_handlers, wake_r, wake_w)
+
+    def _shutdown(self, old_wakeup, old_handlers, wake_r, wake_w) -> None:
+        steps = [
+            lambda: (self.engine.stop("shutdown"), self._report_changes()),
+            *[lambda d=d: self._remove_mouse(d, "shutdown") for d in list(self.mice)],
+            lambda: self.server is not None and self.server.close(),
+            lambda: signal.set_wakeup_fd(old_wakeup),
+            *[lambda s=s, h=h: signal.signal(s, h) for s, h in old_handlers.items()],
+            self.sel.close,
+            *[lambda fd=fd: fd >= 0 and os.close(fd) for fd in (self.wheel_timer, self.push_timer)],
+            wake_r.close,
+            wake_w.close,
+        ]
+        for step in steps:   # release everything, even if one step fails
+            try:
+                step()
+            except Exception as e:
+                log.warning("shutdown step failed: %s", e)
 
     def _on_hotplug(self, monitor: HotplugMonitor) -> None:
         for action, devnode, info in monitor.drain():

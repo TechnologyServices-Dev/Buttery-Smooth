@@ -4,7 +4,7 @@
 enabled = true
 activation = "toggle"          # toggle | hold | both
 pass_through_with_ctrl = false # not implemented yet
-rate_hz = 120                  # 60–500
+rate_hz = 120                  # 60–500: wheel-fallback rate, and max velocity updates/s to the extension
 sensitivity = 1.0
 move_threshold = 15            # "both" mode: farther than this while held = momentary
 axis_snap = false
@@ -16,7 +16,7 @@ enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 300.0
+max_speed = 15000.0            # px/s
 exponent = 3.0
 
 [horizontal]
@@ -24,5 +24,5 @@ enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 300.0
+max_speed = 15000.0            # px/s
 exponent = 3.0

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Motion → velocity (spec §4.5) and direction (spec §4.6).
 
-Pure module. Velocities are in wheel notches per second.
+Pure module. Velocities are in px/s, in page terms: +x scrolls right,
++y scrolls down (toward the end of the document).
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ def saturate(offset: float, limit: float) -> float:
 def axis_velocity(offset: float, axis: AxisConfig) -> float:
     """Signed speed along the mouse-motion direction of one axis (spec §4.5).
 
-    Positive offset gives positive velocity. Does not apply direction or invert.
+    Positive offset gives positive velocity. Does not apply invert.
     """
     if not axis.enabled:
         return 0.0
@@ -38,12 +39,12 @@ def axis_velocity(offset: float, axis: AxisConfig) -> float:
     return math.copysign(v, d)
 
 
-def wheel_velocities(offset_x: float, offset_y: float, cfg: Config) -> tuple[float, float]:
-    """Return (hwheel, wheel) velocities with the signs of REL_HWHEEL and REL_WHEEL.
+def page_velocity(offset_x: float, offset_y: float, cfg: Config) -> tuple[float, float]:
+    """Return (vx, vy) in px/s, page terms (spec §4.6).
 
-    Same-direction default (spec §4.6): mouse down → scroll down, so
-    wheel = -v_y; mouse right → scroll right, so hwheel = +v_x. Each axis's
-    `invert` flips it. With axis snap, a clearly dominated axis is ignored.
+    Same-direction default: REL_X/REL_Y are positive right/down, and so is
+    the page velocity. Each axis's `invert` flips it. With axis snap, a
+    clearly dominated axis is ignored.
     """
     h_axis = cfg.effective_horizontal
     v_axis = cfg.effective_vertical
@@ -57,6 +58,8 @@ def wheel_velocities(offset_x: float, offset_y: float, cfg: Config) -> tuple[flo
         elif ay >= SNAP_RATIO * ax:
             vx = 0.0
 
-    hwheel = -vx if h_axis.invert else vx
-    wheel = vy if v_axis.invert else -vy
-    return hwheel, wheel
+    if h_axis.invert:
+        vx = -vx
+    if v_axis.invert:
+        vy = -vy
+    return vx + 0.0, vy + 0.0   # + 0.0 turns -0.0 into 0.0

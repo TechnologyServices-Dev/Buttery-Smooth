@@ -30,6 +30,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--passthrough", action="store_true",
                    help="grab the mouse and forward every event untouched (no autoscroll); "
                         "for checking that the virtual mouse feels identical")
+    p.add_argument("--wheel", action="store_true",
+                   help="always use the wheel fallback, even if the GNOME Shell extension "
+                        "is connected; for comparing the two outputs")
     p.add_argument("--list-devices", action="store_true",
                    help="list the mice udev knows about, and which would be used; no sudo needed")
     p.add_argument("-v", "--verbose", action="count", default=0,
@@ -92,7 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     from .service import Service
     try:
         service = Service(cfg, path, args.device, args.dry_run, args.timeout,
-                          passthrough=args.passthrough, verbose=args.verbose)
+                          passthrough=args.passthrough, verbose=args.verbose,
+                          wheel_only=args.wheel)
         return service.run()
     except PermissionError as e:
         logging.error("%s: permission denied; run with sudo", e.filename or e)

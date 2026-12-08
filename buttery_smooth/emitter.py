@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Emission accumulator for one wheel axis (spec §4.7).
+"""Wheel-fallback emission accumulator for one wheel axis (spec §4.7.2).
 
 Pure module. Each tick turns a velocity (notches/s) into whole hi-res units,
 keeping the fraction for the next tick, and counts legacy notches each time
@@ -13,6 +13,11 @@ import math
 from .codes import HI_RES_PER_NOTCH
 
 _EPSILON = 1e-6  # hi-res units
+
+# Converts the px/s velocity to wheel notches/s, so the fallback scrolls
+# about as fast as the extension output. Only the speed: every hi-res event
+# is still as small as the protocol allows.
+PX_PER_NOTCH = 50.0
 
 
 class AxisEmitter:

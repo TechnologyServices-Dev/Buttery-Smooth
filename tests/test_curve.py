@@ -2,7 +2,7 @@
 import unittest
 
 from buttery_smooth.config import AxisConfig, Config
-from buttery_smooth.curve import axis_velocity, saturate, wheel_velocities
+from buttery_smooth.curve import axis_velocity, saturate, page_velocity
 
 AXIS = AxisConfig(dead_zone=10, range=100, max_speed=40, exponent=2)
 
@@ -46,48 +46,52 @@ class DirectionTests(unittest.TestCase):
         self.base = Config(vertical=AXIS, horizontal=AXIS)
 
     def test_same_direction_defaults(self):
-        # Mouse down (REL_Y > 0) → scroll down → REL_WHEEL negative.
-        h, w = wheel_velocities(0, 110, self.base)
-        self.assertAlmostEqual(w, -40)
-        self.assertEqual(h, 0)
-        # Mouse right (REL_X > 0) → scroll right → REL_HWHEEL positive.
-        h, w = wheel_velocities(110, 0, self.base)
-        self.assertAlmostEqual(h, 40)
+        # Mouse down (REL_Y > 0) → page scrolls down → vy positive (page terms).
+        self.assertEqual(page_velocity(0, 110, self.base), (0, 40))
+        # Mouse right → scroll right → vx positive; up/left negative.
+        self.assertEqual(page_velocity(110, 0, self.base), (40, 0))
+        self.assertEqual(page_velocity(-110, -110, self.base), (-40, -40))
 
     def test_invert_each_axis(self):
         inv = AxisConfig(dead_zone=10, range=100, max_speed=40, exponent=2, invert=True)
         cfg = Config(link_axes=False, vertical=inv, horizontal=AXIS)
-        h, w = wheel_velocities(110, 110, cfg)
-        self.assertAlmostEqual(w, 40)
-        self.assertAlmostEqual(h, 40)
+        self.assertEqual(page_velocity(110, 110, cfg), (40, -40))
         cfg = Config(link_axes=False, vertical=AXIS, horizontal=inv)
-        h, w = wheel_velocities(110, 110, cfg)
-        self.assertAlmostEqual(w, -40)
-        self.assertAlmostEqual(h, -40)
+        self.assertEqual(page_velocity(110, 110, cfg), (-40, 40))
+
+    def test_no_negative_zero(self):
+        inv = AxisConfig(invert=True)
+        vx, vy = page_velocity(0, 0, Config(vertical=inv))
+        self.assertEqual(str(vx) + str(vy), "0.00.0")
 
     def test_link_axes_uses_vertical_settings(self):
         slow = AxisConfig(dead_zone=10, range=100, max_speed=5, exponent=1)
         cfg = Config(link_axes=True, vertical=slow, horizontal=AXIS)
-        h, _ = wheel_velocities(110, 0, cfg)
-        self.assertAlmostEqual(h, 5)
+        vx, _ = page_velocity(110, 0, cfg)
+        self.assertAlmostEqual(vx, 5)
 
     def test_axis_snap(self):
         cfg = Config(axis_snap=True, vertical=AXIS, horizontal=AXIS)
-        h, w = wheel_velocities(100, 40, cfg)   # x dominates (≥ 2×)
-        self.assertNotEqual(h, 0)
-        self.assertEqual(w, 0)
-        h, w = wheel_velocities(-30, -90, cfg)  # y dominates
-        self.assertEqual(h, 0)
-        self.assertNotEqual(w, 0)
-        h, w = wheel_velocities(80, 60, cfg)    # neither: diagonal
-        self.assertNotEqual(h, 0)
-        self.assertNotEqual(w, 0)
+        vx, vy = page_velocity(100, 40, cfg)   # x dominates (≥ 2×)
+        self.assertNotEqual(vx, 0)
+        self.assertEqual(vy, 0)
+        vx, vy = page_velocity(-30, -90, cfg)  # y dominates
+        self.assertEqual(vx, 0)
+        self.assertNotEqual(vy, 0)
+        vx, vy = page_velocity(80, 60, cfg)    # neither: diagonal
+        self.assertNotEqual(vx, 0)
+        self.assertNotEqual(vy, 0)
 
     def test_no_snap_keeps_both(self):
-        h, w = wheel_velocities(100, 40, self.base)
-        self.assertNotEqual(h, 0)
-        self.assertNotEqual(w, 0)
+        vx, vy = page_velocity(100, 40, self.base)
+        self.assertNotEqual(vx, 0)
+        self.assertNotEqual(vy, 0)
 
+    def test_slowest_speed_starts_near_zero(self):
+        # Default curve: just outside the dead zone the speed is far below 1 px/s.
+        vx, vy = page_velocity(0, 11, Config())
+        self.assertGreater(vy, 0)
+        self.assertLess(vy, 0.01)
 
 if __name__ == "__main__":
     unittest.main()
