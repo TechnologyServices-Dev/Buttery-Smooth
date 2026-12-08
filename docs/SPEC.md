@@ -2,7 +2,7 @@
 
 Windows-style middle-click autoscroll for Linux.
 
-Status: draft v0.8 — 2026-12-08 (smooth output through the GNOME Shell extension)
+Status: draft v0.9 — 2026-12-08 (admin installs once; extension enabled for every user)
 
 **Reference platform:** Ubuntu 26.04.1 LTS — GNOME 50 (Wayland-only), Linux kernel 7.0, Python 3.14. The kernel's hi-res wheel events (`REL_*_HI_RES`) have been in the kernel since 5.0, so the service has no special kernel requirements.
 
@@ -17,6 +17,7 @@ Status: draft v0.8 — 2026-12-08 (smooth output through the GNOME Shell extensi
 - Every behavior is adjustable in a native-looking settings app.
 - **Secure by default:** no user program ever gets access to `/dev/uinput`.
 - **Multi-user:** one system service serves whoever is logged in at the screen, each with their own settings.
+- **Set up once by an admin:** one install, and every user benefits, including users created later, with no setup of their own (§8).
 - **Light:** close to zero CPU when idle, small memory footprint, no extra runtimes beyond what Ubuntu already ships (§4.11).
 
 ## 2. Non-goals
@@ -32,7 +33,7 @@ Status: draft v0.8 — 2026-12-08 (smooth output through the GNOME Shell extensi
 | 1 | **Service**: reads the mouse, freezes the cursor, runs the scroll state machine and computes the scroll velocity | system service, dedicated `buttery-smooth` account | `Buttery-Smooth` | Yes |
 | 2 | **Settings app**: GTK4/libadwaita GUI | the user | `Buttery-Smooth` | Yes |
 | 3 | **CLI**: `buttery-smooth toggle\|enable\|disable\|status\|restart` | the user | `Buttery-Smooth` | Yes |
-| 4 | **GNOME Shell extension**: turns the service's velocity into frame-synced, pixel-exact scrolling and draws the origin marker | inside GNOME Shell | `Buttery-Smooth-Scroll-Marker` | Optional, strongly recommended |
+| 4 | **GNOME Shell extension**: turns the service's velocity into frame-synced, pixel-exact scrolling and draws the origin marker | inside GNOME Shell | `Buttery-Smooth-Scroll-Marker` | Installed by default and turned on for every user automatically (§8); the service still works without it |
 
 Both repos live under the GitHub organization **TechnologyServices-Dev** (`github.com/TechnologyServices-Dev`). All IDs use the project's domain, `technologyservices.dev`, in reverse-DNS form (`dev.technologyservices.ButterySmooth`).
 
@@ -279,7 +280,7 @@ GTK4 + libadwaita (Python/PyGObject), installed with a `.desktop` file so "Butte
 
 ### 5.4 Advanced
 - Update rate (60–500 Hz).
-- Output in use: "Smooth (GNOME Shell extension)" or "Wheel fallback", with a link to install or enable the extension when it's missing.
+- Output in use: "Smooth (GNOME Shell extension)" or "Wheel fallback". If the extension is installed but off, an "Enable" button turns it on for this user. If it isn't installed, a note says so (the admin installs it, §8).
 - Natural scrolling conflict warning (§4.6).
 - "Edit system default…" (admin password required).
 
@@ -354,32 +355,87 @@ The repo keeps its name. The extension now also does the smooth scrolling, not j
 - Verified headless: a stage grab mid-scroll produced `end` within a millisecond and 0 px of further scrolling, and so did a scroll mode started during a grab.
 
 **Marker**
-- On `start`: read the pointer position (`global.get_pointer()`) and add a non-reactive `St.Icon` to the top UI layer at that point. Because the cursor is frozen, that is exactly 0,0.
-- On `stop` or disconnect: remove it.
+- The marker is the Buttery-Smooth icon, from `icons/buttery-smooth-<N>.png` in the extension (N = 16, 32, 64, 128, 256).
+  - The same artwork is the app icon in the service repo, `data/icons/hicolor/<N>x<N>/apps/dev.technologyservices.ButterySmooth.png` (§8.4).
+- On `start`: read the pointer position (`global.get_pointer()`) and add an `St.Icon` centred on that point. Because the cursor is frozen, that is exactly 0,0.
+  - **Size:** 32 device pixels on a 1080-line screen, growing with the monitor's real pixel height, so it looks about the same size on every screen whatever its resolution and scale setting. For example, 64 px on 3840 × 2160 at 100% or at 200%. Formula: `32 × max(1, device height / 1080)`, where device height is the monitor's logical height × its scale, divided by St's theme scale (1 in GNOME's logical layout, the integer scale otherwise). The St icon size is that divided by the monitor scale.
+  - It goes in `Main.layoutManager.uiGroup` as the last child, above windows and the top bar. Only GNOME's dialog-dimming layers sit above it, so a dialog dims it too.
+  - File: the smallest one with at least that many pixels (32 px file at 1080p, 64 px at 2160p, the 64 px file scaled down at 1440p), so it is sharp on every screen. Verified headless: 32 px at 1920 × 1080 and 64 px at 3840 × 2160, both at 100%.
+  - Not reactive, so it is never picked: scroll events and clicks still reach the window underneath. Verified headless: with the marker directly under the pointer, the app received the full scroll amount.
+  - While it is shown, `global.compositor.disable_unredirect()` keeps it visible over fullscreen apps (video, games) that would otherwise bypass compositing.
+- On `stop`, a disconnect, or Shell UI taking the pointer (`end`): remove it and re-enable unredirection.
+- Shown only with extension output. With the wheel fallback (`--wheel`, or the extension connecting after scroll mode started), the service sends the extension nothing, so there is no marker.
 - Later: arrows for the current direction, from the `v` lines it already receives.
 
 **General**
+- Installed system-wide by the `gnome-shell-extension-buttery-smooth` package, and turned on for each user by the login item (§8.3). It can also be installed from extensions.gnome.org.
 - With fast user switching, a background user's extension stays connected but receives nothing (§4.7.1).
 - No spawned processes and no binaries, so it stays simple for extensions.gnome.org review.
 - Initial `metadata.json`: `"shell-version": ["50"]` (Ubuntu 26.04 LTS).
 - Maintenance: Ubuntu 26.04 LTS stays on GNOME 50, so the reference platform needs no changes until the next LTS. To support newer GNOME releases (March/September), test and add each version to `shell-version`. Never claim support for future versions. The Clutter virtual-device and frame-clock APIs used here are internal to GNOME Shell and may change between releases.
 
-## 8. Packaging (later)
+## 8. Packaging and installation
 
-A `.deb` (and possibly a PPA) containing:
-- Service, CLI and settings app (Python), with dependencies on `python3-evdev`, `python3-pyudev`, `python3-tomli-w`, `python3-gi` and libadwaita, all from Ubuntu's own repositories.
-- `buttery-smooth.service` (system unit with hardening and watchdog)
-- `sysusers.d` entry for the `buttery-smooth` account and group
-- udev rules (uinput group, mouse ACLs)
-- D-Bus system policy file and polkit action/rules files
-- `/etc/buttery-smooth/config.toml` (system default)
-- `.desktop` file and icon
+**Goal: an admin sets it up once, and every user benefits without any setup of their own.** On a machine, the whole installation is:
 
-The extension is published separately on extensions.gnome.org.
+```
+sudo apt install buttery-smooth
+```
 
-### 8.1 Install layout (.deb)
+No third repo: each repo packages itself, and both packages come from one PPA.
 
-Standard Ubuntu locations; the package owns everything under `/usr`.
+### 8.1 Packages
+
+| Package | Built from | Contains |
+|---|---|---|
+| `buttery-smooth` | `Buttery-Smooth/debian/` | Service, CLI and settings app (Python); `buttery-smooth.service` (system unit with hardening and watchdog); `sysusers.d` entry for the `buttery-smooth` account and group; udev rules (uinput group, mouse ACLs); D-Bus system policy and polkit files; `/etc/buttery-smooth/config.toml` (system default); `.desktop` file and icon. **`Recommends: gnome-shell-extension-buttery-smooth`**, so apt installs the extension by default |
+| `gnome-shell-extension-buttery-smooth` | `Buttery-Smooth-Scroll-Marker/debian/` | The extension, installed **system-wide**; the login item and its helper (§8.3). `Depends:` on `gnome-shell` for the versions listed in `metadata.json`'s `shell-version` |
+
+- Dependencies come only from Ubuntu's own repositories: `python3-evdev`, `python3-pyudev`, `python3-tomli-w`, `python3-gi` and libadwaita.
+- The extension can also be published on extensions.gnome.org for people who install it themselves. A copy installed that way, in a user's home folder, takes precedence over the system-wide one; the UUID is the same.
+- An admin who wants no extension installs with `--no-install-recommends`, or removes the extension package. Everyone then gets the wheel fallback (§4.7.2).
+
+### 8.2 What happens on install
+
+1. `buttery-smooth`: systemd-sysusers creates the account, udev reloads its rules and re-triggers the mice so the ACLs apply, and the unit is enabled and started. **Autoscroll works at once** for whoever is at the screen, using the wheel fallback until the extension is running.
+2. `gnome-shell-extension-buttery-smooth`: the extension and the login item are put in place.
+3. **Each user's next login:** the login item turns the extension on for that user (§8.3). From then on scrolling is smooth. This applies to every existing user and to every user created later.
+4. Nobody configures anything. Everyone starts with the admin's system default (§4.8) until they change a setting themselves.
+
+- Only catch: users who are logged in during installation must log out and back in once. GNOME Shell on Wayland only discovers a newly installed extension at login.
+- **Setup always ends with a message saying so.** Both the extension package's install script (`postinst`) and `install.sh` (§8.5) print it to the terminal as their **final output**, after everything else (including the apt or install progress lines), so it is the last thing the admin sees:
+
+  ```
+  Buttery-Smooth is installed. Middle-click autoscroll works now.
+  To turn on smooth scrolling, log out and log back in.
+  Anyone else who is logged in right now needs to do the same; everyone else gets it automatically at their next login.
+  ```
+
+  Package installs and upgrades print it only when the extension is newly installed or its files changed. Removals and reinstalls with no changes print nothing.
+
+  How the package makes it the final line:
+  - Under apt, `postinst` runs in the middle of package processing, and apt can print more afterwards (for example "Processing triggers for man-db…"). So when `postinst` sees it is running under apt (apt sets `DPKG_FRONTEND_LOCKED`), it only leaves a flag file, `/run/gnome-shell-extension-buttery-smooth.relogin-notice`. That path is separate from the service's `/run/buttery-smooth/`, which systemd removes when the service stops.
+  - The extension package ships an apt hook, `/etc/apt/apt.conf.d/99buttery-smooth`, with `DPkg::Post-Invoke`. It runs after all package processing, prints the message if the flag exists, and removes the flag.
+  - Without apt (`dpkg -i`), `postinst` prints the message itself, at the end of its own output.
+  - `install.sh` simply prints it as its last step.
+- The login screen has no user extensions, so autoscroll there uses the wheel fallback.
+- On removal, the service and extension files go away. Each user's enabled-extension list keeps our UUID, which GNOME ignores once the extension is gone, along with the small marker file from §8.3. Both are harmless and are left alone: a package can't safely edit every user's home.
+
+### 8.3 Enabling the extension for every user: the login item
+
+GNOME keeps the enabled-extensions list per user. A package can't write it at install time (no user session), and the system-wide alternatives don't work (§11). So the extension package ships a login item that runs in each user's session:
+
+- `/etc/xdg/autostart/dev.technologyservices.ButterySmooth.EnableExtension.desktop`: `OnlyShowIn=GNOME;` (matches Ubuntu's `ubuntu:GNOME`), `NoDisplay=true`, and runs the helper below. GNOME Shell is already running by then, so it has found the system-wide extension.
+- Helper `/usr/libexec/gnome-shell-extension-buttery-smooth/enable-once` (POSIX shell):
+  - If `${XDG_STATE_HOME:-~/.local/state}/buttery-smooth/extension-enabled` exists, it exits. It acts **once per user**, so a user who deliberately turns the extension off keeps it off, and still gets the wheel fallback.
+  - Otherwise it runs `gnome-extensions enable buttery-smooth-scroll-marker@technologyservices.dev`. On success it writes the marker file. On failure it writes no marker and tries again at the next login. The failure is logged to the journal: for example, the shell didn't know the extension yet, or an admin locked the setting.
+  - It changes nothing else in the user's extension settings.
+- Managed machines: an admin who locks `org.gnome.shell enabled-extensions` with dconf must include our UUID in the locked list; the login item can't change a locked key. The README says so.
+- If a user has switched off all extensions (`disable-user-extensions`), ours stays off too. The settings app shows the output in use (§5.4), and the wheel fallback still works.
+
+### 8.4 Install layout (.deb)
+
+Standard Ubuntu locations; the packages own everything under `/usr`.
 
 | What | Where |
 |---|---|
@@ -392,20 +448,39 @@ Standard Ubuntu locations; the package owns everything under `/usr`.
 | D-Bus policy | `/usr/share/dbus-1/system.d/dev.technologyservices.ButterySmooth.conf` |
 | polkit | `/usr/share/polkit-1/actions/` and `/usr/share/polkit-1/rules.d/` |
 | Settings app launcher | `/usr/share/applications/dev.technologyservices.ButterySmooth.desktop` |
+| App icon | `/usr/share/icons/hicolor/<N>x<N>/apps/dev.technologyservices.ButterySmooth.png` (from `data/icons/` in the repo) |
 | System default config | `/etc/buttery-smooth/config.toml` |
 | Per-user settings | `/var/lib/buttery-smooth/users/` (created by systemd's `StateDirectory=`) |
+| Output socket | `/run/buttery-smooth/output.sock` (created by systemd's `RuntimeDirectory=`) |
+| GNOME Shell extension (including its `icons/`) | `/usr/share/gnome-shell/extensions/buttery-smooth-scroll-marker@technologyservices.dev/` |
+| Login item | `/etc/xdg/autostart/dev.technologyservices.ButterySmooth.EnableExtension.desktop` |
+| Login-item helper | `/usr/libexec/gnome-shell-extension-buttery-smooth/enable-once` |
+| apt hook for the final log-out-and-in message | `/etc/apt/apt.conf.d/99buttery-smooth` |
+| Per-user marker (written by the helper) | `~/.local/state/buttery-smooth/extension-enabled` |
 
-### 8.2 Development layout
+### 8.5 Development layout
 
 | What | Where |
 |---|---|
 | Repos (working copies) | `~/Projects/Buttery-Smooth/` and `~/Projects/Buttery-Smooth-Scroll-Marker/` |
 | Service, phase 1 | Run straight from the repo with `sudo` |
-| Hand-installed udev rules, phase 2 | `/etc/udev/rules.d/` (the admin location, so it never collides with the package) |
-| Hand-installed systemd unit, phase 2 | `/etc/systemd/system/` |
-| GNOME Shell extension | Symlink the repo to `~/.local/share/gnome-shell/extensions/buttery-smooth-scroll-marker@technologyservices.dev` (log out and back in to reload) |
+| GNOME Shell extension, phase 1 | Symlink the repo to `~/.local/share/gnome-shell/extensions/buttery-smooth-scroll-marker@technologyservices.dev` (log out and back in to reload) |
+| Machine setup, phase 2 onward | `sudo ./install.sh` in `Buttery-Smooth` (with `--uninstall` to undo) sets a machine up **the same way the packages will**, from the working copies, so the admin-installs-once flow can be tested before the `.deb` exists. It ends with the log-out-and-in message from §8.2 |
 
-Remove the hand-installed files from `/etc` before installing the `.deb`, so the packaged versions take effect.
+What `install.sh` puts where. It uses the admin locations (`/etc`, `/usr/local`), so it never collides with the packages:
+
+| What | Where |
+|---|---|
+| Service code and executable | `/usr/local/lib/buttery-smooth/` (a copy) |
+| udev rules | `/etc/udev/rules.d/70-buttery-smooth.rules` |
+| systemd unit | `/etc/systemd/system/buttery-smooth.service` |
+| System account | `/etc/sysusers.d/buttery-smooth.conf` |
+| System default config | `/etc/buttery-smooth/config.toml` (kept if it already exists) |
+| GNOME Shell extension | `/usr/local/share/gnome-shell/extensions/<uuid>/`: a **copy**, not a symlink, because other users can't read your home folder |
+| Login item and helper | `/etc/xdg/autostart/` and `/usr/local/libexec/buttery-smooth/` |
+
+- Remove a phase-1 `~/.local/share/gnome-shell/extensions/` symlink before testing `install.sh`, or your home copy shadows the system-wide one.
+- Run `sudo ./install.sh --uninstall` before installing the `.deb`, so the packaged versions take effect.
 
 ## 9. Licensing
 
@@ -425,12 +500,13 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
    - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run] [--wheel] [--list-devices] [-v]`.
    - Config comes from `--config` (default: `config/default.toml` in the repo) and is reloaded on `SIGHUP`. `--device` overrides the config's `devices` list.
    - `--dry-run` reads and logs events, state changes and computed velocities without grabbing or emitting anything.
-   - **Smooth output** is part of Phase 1, because the feel can't be tuned without it: the output socket (§4.7.1) in the service, and the extension's connection and smooth-scrolling parts (§7) in `Buttery-Smooth-Scroll-Marker`. The wheel fallback stays, and `--wheel` forces it for comparison.
+   - **Smooth output** is part of Phase 1, because the feel can't be tuned without it: the output socket (§4.7.1) in the service, and the extension's connection, smooth-scrolling and Shell-UI parts (§7) in `Buttery-Smooth-Scroll-Marker`. The wheel fallback stays, and `--wheel` forces it for comparison.
+   - The **origin marker** (§7) is also part of Phase 1.
    - D-Bus, polkit, the system account, udev rules, logind and "Only with Ctrl held" come in later phases.
-2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching.
+2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching, and `install.sh` (§8.5). `install.sh` sets a machine up the way the packages will, including the system-wide extension and the login item, so the admin-installs-once flow is tested from Phase 2 on.
 3. **Settings app**.
-4. **Extension completion**: the marker, the settings-app status (§5.4), and submission to extensions.gnome.org.
-5. **Packaging + README**.
+4. **Extension completion**: the settings-app status (§5.4), and submission to extensions.gnome.org.
+5. **Packaging + README**: the two packages and the PPA (§8.1), the login item and helper (§8.3), and the README, including the locked-dconf note for managed machines.
 6. **Later**: directional arrows on the marker; a Rust rewrite of the service if the budget demands it; a proposal to libinput/GNOME for autoscroll as a built-in scroll method.
 
 ## 11. Open items
@@ -447,6 +523,11 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
   - with mouse natural scrolling on, confirm that the extension's output is not flipped (§4.6);
   - wheel fallback without the extension: Shell UI that takes the pointer (Alt+Tab, overview) also receives the wheel fallback's events, and nothing reports it. A known limit of the fallback.
 - Several GNOME sessions of the same user at once (rare): only the most recent connection gets output.
+- ~~Enabling the extension for every user~~ → decided: the package installs it system-wide and a login item turns it on once per user (§8.3). Rejected:
+  - adding it to Ubuntu's session-mode list (`/usr/share/gnome-shell/modes/ubuntu.json`), which belongs to Ubuntu and would be overwritten or replace Ubuntu's list;
+  - a dconf default for `enabled-extensions`, ignored for every user whose list was ever changed (on Ubuntu, effectively everyone);
+  - locking that key, which would stop users managing their other extensions.
+- ~~A third repo for the installer~~ → decided: no; each repo builds its own package, served from one PPA (§8.1).
 - ~~Notched feel with hi-res wheel output~~ → decided: smooth output as finger scrolling through the GNOME Shell extension, with the wheel as fallback (§3, §4.7).
 - ~~Permission model for uinput~~ → decided: dedicated system account and a sandboxed system service; no user access to uinput (§4.3).
 - ~~Target Ubuntu version~~ → decided: Ubuntu 26.04.1 LTS / GNOME 50.
