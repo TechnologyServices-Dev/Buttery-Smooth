@@ -2,7 +2,7 @@
 
 Windows-style middle-click autoscroll for Linux.
 
-Status: draft v0.7 — 2026-12-02
+Status: draft v0.8 — 2026-12-08 (smooth output through the GNOME Shell extension)
 
 **Reference platform:** Ubuntu 26.04.1 LTS — GNOME 50 (Wayland-only), Linux kernel 7.0, Python 3.14. The kernel's hi-res wheel events (`REL_*_HI_RES`) have been in the kernel since 5.0, so the service has no special kernel requirements.
 
@@ -12,6 +12,7 @@ Status: draft v0.7 — 2026-12-02
 
 - Click the middle mouse button to toggle autoscroll on/off.
 - While on, the click point is the origin (0,0). Moving the mouse away from it scrolls in the same direction, faster the farther you move.
+- **Buttery smooth:** the page glides continuously, pixel by pixel, in step with the display. It never moves in steps or notches, from a crawl of about 1 px/s up to fast enough to fly through a long page.
 - Works in every app, on Wayland and X11, without patching GNOME.
 - Every behavior is adjustable in a native-looking settings app.
 - **Secure by default:** no user program ever gets access to `/dev/uinput`.
@@ -28,21 +29,27 @@ Status: draft v0.7 — 2026-12-02
 
 | # | Component | Runs as | Repo | Required |
 |---|-----------|---------|------|----------|
-| 1 | **Service**: reads the mouse, freezes the cursor and sends smooth scroll events | system service, dedicated `buttery-smooth` account | `Buttery-Smooth` | Yes |
+| 1 | **Service**: reads the mouse, freezes the cursor, runs the scroll state machine and computes the scroll velocity | system service, dedicated `buttery-smooth` account | `Buttery-Smooth` | Yes |
 | 2 | **Settings app**: GTK4/libadwaita GUI | the user | `Buttery-Smooth` | Yes |
 | 3 | **CLI**: `buttery-smooth toggle\|enable\|disable\|status\|restart` | the user | `Buttery-Smooth` | Yes |
-| 4 | **Marker extension**: GNOME Shell extension that only draws the origin marker | inside GNOME Shell | `Buttery-Smooth-Scroll-Marker` | Optional |
+| 4 | **GNOME Shell extension**: turns the service's velocity into frame-synced, pixel-exact scrolling and draws the origin marker | inside GNOME Shell | `Buttery-Smooth-Scroll-Marker` | Optional, strongly recommended |
 
 Both repos live under the GitHub organization **TechnologyServices-Dev** (`github.com/TechnologyServices-Dev`). All IDs use the project's domain, `technologyservices.dev`, in reverse-DNS form (`dev.technologyservices.ButterySmooth`).
 
-The service never depends on the extension. If the extension is missing or broken, only the marker disappears.
+The service never depends on the extension. Without it (not installed, disabled, crashed, or another desktop), the service falls back to scrolling with its virtual mouse's hi-res wheel (§4.7.2). That still works everywhere, but many apps treat wheel events as notches and the page moves in small steps. The marker also disappears.
+
+Why the extension is needed for true smoothness: apps handle **wheel** scrolling in notch-sized steps (their own step size per notch, smoothing animations, rounding), however finely the wheel events are divided. Apps apply **finger** (touchpad) scrolling pixel for pixel. On GNOME Wayland only the compositor can create finger scrolling without pretending to be a touchpad, so the scroll events have to be made inside GNOME Shell.
 
 ```
- real mouse ──► /dev/input/eventX ──(exclusive grab)──► SERVICE ──► /dev/uinput virtual mouse ──► GNOME/libinput ──► apps
-                                                          │  (system service, own account, sandboxed)
-                    /var/lib/buttery-smooth/ ◄────────────┤
+ real mouse ──► /dev/input/eventX ──(exclusive grab)──► SERVICE ──► /dev/uinput virtual mouse ──► GNOME ──► apps
+                                                          │  (system service,    (clicks, cursor motion,
+                                                          │   own account,        wheel fallback §4.7.2)
+                    /var/lib/buttery-smooth/ ◄────────────┤   sandboxed)
+                                                          ├── output socket (§4.7.1) ──► GNOME Shell extension
+                                                          │                              (finger scroll every frame,
+                                                          │                               origin marker) ──► apps
                                                           │ D-Bus (system bus, polkit-checked)
-                                    settings app / CLI ◄──┼──► marker extension (optional, listen-only)
+                                    settings app / CLI ◄──┘
 ```
 
 ## 4. Service
@@ -56,11 +63,9 @@ The service never depends on the extension. If the extension is missing or broke
 - Finds pointer devices (`ID_INPUT_MOUSE=1`) via udev, both at startup and on hotplug. A node is skipped if it also has any of `ID_INPUT_TOUCHPAD`, `ID_INPUT_KEYBOARD`, `ID_INPUT_TABLET`, `ID_INPUT_JOYSTICK` or `ID_INPUT_POINTINGSTICK`, or if it is one of our own virtual devices (name starts with `Buttery-Smooth:`). Consequence: a mouse whose single event node also reports as a keyboard is not supported, because grabbing it would grab keys.
 - Takes **exclusive control** of each selected mouse (`EVIOCGRAB`) and creates **one uinput virtual mouse per real mouse** that copies the real mouse's buttons and axes.
   - The virtual device is named `Buttery-Smooth: <real name>` and copies the real mouse's bus type, vendor, product and version IDs, so libinput quirks and hwdb entries still match.
-- Each real mouse has its own independent scroll state (see §11, several mice).
-- A mouse is grabbed only when none of its buttons is held (checked with `EVIOCGKEY`), so GNOME never sees a press without its release. Until then its events go straight to GNOME and the service retries after each event batch.
-- On release (shutdown, deselection, unplug) the real mouse is ungrabbed first, then the virtual mouse is destroyed.
+- There is **one scroll mode for the whole system**, shared by every selected mouse (§4.4). Each mouse still has its own virtual device and its own record of which buttons it has forwarded.
 - **Idle:** every event is forwarded untouched, so the mouse feels unchanged.
-- **Scroll mode:** relative motion (`REL_X/REL_Y`) is *not* forwarded, which freezes the cursor. Motion goes into the offset instead. The virtual device also advertises and emits `REL_WHEEL`, `REL_WHEEL_HI_RES`, `REL_HWHEEL` and `REL_HWHEEL_HI_RES`.
+- **Scroll mode:** relative motion (`REL_X/REL_Y`) is *not* forwarded, which freezes the cursor. Motion goes into the offset instead. The virtual device always advertises `REL_WHEEL`, `REL_WHEEL_HI_RES`, `REL_HWHEEL` and `REL_HWHEEL_HI_RES`, so it can forward the real wheel and emit the wheel fallback (§4.7.2).
 - Only mouse interfaces are grabbed. Keyboards, including keyboard interfaces on gaming mice, are never opened.
 
 ### 4.3 Permissions and sandboxing
@@ -70,7 +75,7 @@ The service never depends on the extension. If the extension is missing or broke
 - **systemd hardening** in the unit:
   - `User=buttery-smooth`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=`
   - `DeviceAllow=` limited to `/dev/uinput` and input event devices; `DevicePolicy=closed`
-  - `ProtectSystem=strict`, `ProtectHome=yes`, `StateDirectory=buttery-smooth`, `PrivateTmp=yes`
+  - `ProtectSystem=strict`, `ProtectHome=yes`, `StateDirectory=buttery-smooth`, `RuntimeDirectory=buttery-smooth` (output socket, §4.7.1), `PrivateTmp=yes`
   - `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (netlink for udev hotplug)
   - `SystemCallFilter=@system-service`
 - Result: even if the service had a bug, it couldn't reach the network, the user's home directory or keyboards, and no user program can use uinput to inject keystrokes.
@@ -85,13 +90,19 @@ The service never depends on the extension. If the extension is missing or broke
 
 Middle-button **releases** are always swallowed while the feature is enabled.
 
+**One toggle for all mice.** Scroll mode is a single system-wide on/off state, and every selected mouse controls it:
+- A middle press on **any** mouse turns it on or off. In toggle mode, starting on one mouse and stopping with another works.
+- While it is on, motion from **every** mouse adds to the one offset, and no mouse moves the cursor.
+- Hold and Both modes: the release that matters is the middle release on the mouse whose press started scroll mode. Middle releases on other mice are swallowed and ignored.
+- The wheel-fallback output (§4.7.2) goes out through the virtual device of the mouse that started scroll mode.
+
 Scroll mode turns off when:
 - the middle button is clicked again;
-- any other mouse button is pressed (that press and its matching release are swallowed);
-- the mouse's own wheel (vertical or horizontal) is turned, as on Windows (all wheel events in that event frame are swallowed);
+- any other button is pressed on any mouse (that press and its matching release are swallowed);
+- the wheel (vertical or horizontal) of any mouse is turned, as on Windows (all wheel events in that event frame are swallowed);
 - `buttery-smooth disable` or `toggle` is run, or the feature is disabled in settings;
 - the active user changes (§4.9);
-- the grabbed device is unplugged.
+- the mouse that started scroll mode is unplugged or released. Unplugging any other mouse doesn't end it.
 
 (No Esc key: the service deliberately reads only mice, never keyboards.)
 
@@ -115,7 +126,8 @@ else:
 | 1 | Linear |
 | > 1 | Curved: slow near the origin, ramps up (default) |
 
-- Units: `max_speed` is in **wheel notches per second** (1 notch = 120 hi-res units). Each app decides how far one notch scrolls.
+- Units: `max_speed`, and so `v`, is in **pixels per second**: Wayland scroll-axis units, which is what the extension sends (§4.7.1). Each app scales finger scrolling the way it scales a touchpad (GTK4 scrolled windows, for example, move 2.5 px per unit), so this is close to screen pixels but not exact in every app. The wheel fallback converts with a fixed `PX_PER_NOTCH` (§4.7.2).
+- With `exponent > 1` the speed just outside the dead zone is a small fraction of 1 px/s and rises smoothly, so scrolling starts at a crawl with no jump.
 - The offset is collected from raw motion while the cursor is frozen, so no screen position is needed.
 - The stored offset itself **saturates** at ±(`dead_zone` + `range`), not just the value fed to the formula. Moving far past the clamp therefore costs nothing: moving back by `range` always brings you back to the dead zone.
 - The offset resets to 0 each time scroll mode starts.
@@ -124,16 +136,51 @@ else:
 
 ### 4.6 Direction
 - Default "same direction": mouse down → page scrolls down; mouse right → page scrolls right.
-  - Vertical: `REL_Y` positive is down, and `REL_WHEEL` positive is scroll up, so `wheel = -v`.
-  - Horizontal: `REL_X` positive is right, and `REL_HWHEEL` positive is right, so `hwheel = +v`.
-- `invert_vertical` and `invert_horizontal` flip each axis independently.
-- ⚠️ GNOME's mouse "Natural scrolling" setting also applies to our virtual device and flips the result. The settings app (running as the user) should detect it (`org.gnome.desktop.peripherals.mouse natural-scroll`) and warn.
+- The service computes the velocity **in page terms**: +y = toward the end of the document (down), +x = toward the right. `REL_Y` and `REL_X` are positive down and right, so `vy = v(offset_y)` and `vx = v(offset_x)`.
+  - Extension output (§4.7.1): sent as is. Clutter's finger scroll uses the same convention (+dy scrolls down).
+  - Wheel fallback (§4.7.2): `REL_WHEEL` positive is scroll up, so `wheel = -vy`; `REL_HWHEEL` positive is right, so `hwheel = +vx`.
+- `invert` (per axis) flips that axis's velocity in the service, before output.
+- ⚠️ GNOME's mouse "Natural scrolling" setting applies to the wheel fallback only, because our uinput mouse goes through libinput. It does **not** apply to the extension's output: the compositor creates that output itself, outside libinput. In the GNOME 50 test, +dy scrolled down with the default settings (touchpad natural scrolling on); it still has to be confirmed on a desktop with mouse natural scrolling on (§11). So the settings app (running as the user) warns only when `org.gnome.desktop.peripherals.mouse natural-scroll` is on **and** the extension is not active, because then directions differ between the two outputs.
 
-### 4.7 Emission
-- Fixed-rate loop **only while scroll mode is on**, default **120 Hz** (configurable 60–500, for high-refresh monitors). The timer is stopped the moment scroll mode ends.
-- Each tick: `acc += v * 120 / rate` hi-res units. Emit the integer part as `REL_*_HI_RES` and keep the fraction, so slow speeds stay accurate even at 500 Hz.
+### 4.7 Output
+
+The service has two ways to turn the velocity into scrolling. It uses the extension whenever one is connected for the active user, and the wheel fallback otherwise. The choice is made when scroll mode starts. If the extension disconnects during scroll mode, the service switches to the wheel fallback immediately. A newly connected extension is used from the next start.
+
+#### 4.7.1 Extension output (preferred)
+
+The service only sends **velocity changes**. The extension does the emitting, in step with the display (§7).
+
+- **Output socket:** a Unix stream socket at `/run/buttery-smooth/output.sock` (mode `0666`).
+  - On every connection the service checks the peer's UID with `SO_PEERCRED`. It sends output only to connections of the **active user** (§4.9), and only to the most recent one if there are several.
+  - Other connections stay open but receive nothing, so a background user's extension simply waits and needs no reconnect logic. The service re-checks every connection when the active user changes.
+- **Protocol:** UTF-8 lines ending in `\n`.
+  - Service → extension: `hello 1` on connect (protocol version 1). Unknown lines are ignored, so the protocol can grow.
+  - Extension → service: `output 1` (ready to scroll). Until then the connection doesn't count.
+  - Then service → extension:
+
+    | Line | Meaning |
+    |---|---|
+    | `start` | Scroll mode turned on. The marker appears at the pointer, which is the frozen origin |
+    | `v <vx> <vy>` | New velocity in px/s, in page terms (§4.6), after invert, axis snap and disabled axes. Plain decimal numbers |
+    | `stop` | Scroll mode turned off. Scrolling stops and the marker disappears |
+
+- **When velocity is sent:** only when it changes, at most `rate_hz` times per second.
+  - A change right after the previous message waits on a one-shot timer for the rest of that `1/rate_hz` interval, so the latest value always arrives.
+  - Nothing is sent while the mouse is still, so the service has no wakeups in scroll mode while the velocity is constant.
+- **Write failure or a full socket buffer:** the connection is dropped, which counts as a disconnect (switch to the wheel fallback). A stuck extension can never block the service.
+- **Phase 1** (run with `sudo`, no system account): the service creates `/run/buttery-smooth/` itself and accepts only the UID in `SUDO_UID`. It removes the socket on exit.
+
+#### 4.7.2 Wheel fallback
+
+- Fixed-rate loop **only while scroll mode is on**, default **120 Hz** (configurable 60–500). The timer is stopped the moment scroll mode ends.
+- Velocity in px/s is converted to notches/s with a fixed `PX_PER_NOTCH = 50`. That is roughly what common apps scroll per notch; it is a constant tuned during the prototype, not a setting.
+  - `PX_PER_NOTCH` only matches the fallback's **speed** to the extension's. It does not change the **step size**.
+  - Every event is already as small as the protocol allows: 1 hi-res unit = 1/120 notch at slow speeds. At fast speeds a step is `speed / rate_hz`, so a higher `rate_hz` means more, smaller steps.
+  - A smaller `PX_PER_NOTCH` (e.g. 1) only multiplies every speed by 50. Sending many whole notches quickly would be the most notched output possible, because apps scroll a full step for each one.
+- Each tick: `acc += notches_per_s * 120 / rate` hi-res units. Emit the integer part as `REL_*_HI_RES` and keep the fraction, so slow speeds stay accurate even at 500 Hz.
 - Emit a legacy `REL_WHEEL`/`REL_HWHEEL` each time the accumulated hi-res total crosses ±120, for apps that only read legacy notches. Each axis keeps its own legacy remainder (hi-res units emitted but not yet counted as a notch). The remainder resets when that axis's direction flips, and all accumulators reset when scroll mode starts.
-- Known limit: older apps and some apps running through XWayland jump a full notch at a time. Nothing on our side can fix that.
+- libinput treats our uinput mouse as a virtual device, so it skips its hi-res wheel debouncing and doesn't accelerate the wheel. Our hi-res events reach GNOME unchanged.
+- Known limit, and the reason the extension exists: apps handle wheel events in notch-sized steps, however finely they are divided. Many apps visibly step, and older apps and some apps running through XWayland jump a full notch at a time.
 
 ### 4.8 Config storage
 - The service cannot read home directories (`ProtectHome=yes`), so settings are stored by the service itself:
@@ -146,7 +193,7 @@ else:
 enabled = true
 activation = "toggle"          # toggle | hold | both
 pass_through_with_ctrl = false
-rate_hz = 120                  # 60–500
+rate_hz = 120                  # 60–500: wheel-fallback rate, and max velocity updates/s to the extension
 sensitivity = 1.0
 move_threshold = 15            # "both" mode: farther than this while held = momentary
 axis_snap = false
@@ -158,19 +205,19 @@ enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 40.0
-exponent = 2.0
+max_speed = 15000.0             # px/s
+exponent = 3.0
 
 [horizontal]
 enabled = true
 invert = false
 dead_zone = 10
 range = 300
-max_speed = 40.0
-exponent = 2.0
+max_speed = 15000.0             # px/s
+exponent = 3.0
 ```
 
-Defaults are starting points to tune during the prototype.
+Defaults are starting points to tune during the prototype. `max_speed = 15000` px/s equals the Phase 1 wheel default of 300 notches/s (300 × `PX_PER_NOTCH`).
 
 - `dead_zone`, `range` and `move_threshold` are in device counts × `sensitivity`, so they depend on the mouse's DPI.
 - A `devices` entry matches a mouse by its exact name, its event node path (`/dev/input/eventN`), or `vvvv:pppp` (USB vendor:product in hex).
@@ -178,7 +225,7 @@ Defaults are starting points to tune during the prototype.
 
 ### 4.9 Multi-user
 - The service follows the **active graphical session on `seat0`** using systemd-logind's D-Bus signals (event-driven, no polling).
-- When the active user changes (login, logout, fast user switching), the service ends scroll mode and loads that user's config, or the system default if they have none.
+- When the active user changes (login, logout, fast user switching), the service ends scroll mode and loads that user's config, or the system default if they have none. It also switches the extension output to that user's connection, if any (§4.7.1).
 - At the login screen (no active user), the system default applies.
 - SSH and other remote sessions are ignored; only the person at the screen matters.
 
@@ -188,6 +235,8 @@ Defaults are starting points to tune during the prototype.
 - **Restart storm protection:** `StartLimitBurst=5` within `StartLimitIntervalSec=60`; after that systemd stops trying and the mouse simply works without autoscroll.
 - **Panic shortcut:** a polkit rule lets the active local user restart `buttery-smooth.service` without a password. The README shows how to bind `buttery-smooth restart` in **Settings → Keyboard → Custom Shortcuts**. The keyboard is never grabbed, so this always works.
 - **Failure to start:** nothing is grabbed, so the mouse behaves normally.
+- **Extension fails or disconnects:** the service switches to the wheel fallback (§4.7.2) and scrolling continues.
+- **Service fails while the extension is scrolling:** the socket closes, and the extension treats that as `stop`: scrolling stops and the marker disappears at once. The extension then waits for the socket to come back. It never keeps scrolling without a live service.
 
 ### 4.11 Resource budget
 
@@ -195,7 +244,8 @@ Defaults are starting points to tune during the prototype.
 |---|---|
 | Mouse still | **No wakeups** except the watchdog ping (~every 1.5 s) |
 | Mouse moving, not scrolling | One read + one write per event batch; **< 1% of one core** with a 1000 Hz gaming mouse |
-| Scroll mode at 500 Hz | **< 2% of one core** |
+| Scroll mode, wheel fallback at 500 Hz | **< 2% of one core** |
+| Scroll mode, extension output | Service: wakes only when the velocity changes (at most `rate_hz`/s). GNOME Shell: one short callback per display frame while the velocity is non-zero, and none while it is zero |
 | Memory | **< 40 MB RSS** for the Python prototype |
 
 - Everything is event-driven (`epoll`); there is no polling loop.
@@ -225,6 +275,7 @@ GTK4 + libadwaita (Python/PyGObject), installed with a `.desktop` file so "Butte
 
 ### 5.4 Advanced
 - Update rate (60–500 Hz).
+- Output in use: "Smooth (GNOME Shell extension)" or "Wheel fallback", with a link to install or enable the extension when it's missing.
 - Natural scrolling conflict warning (§4.6).
 - "Edit system default…" (admin password required).
 
@@ -249,9 +300,11 @@ The service identifies each caller by its D-Bus peer credentials (UID) and check
 | `SetConfig(s)` | method | Validate and save the caller's config; applies immediately if they are the active user | The caller, for their own config |
 | `GetSystemDefault()` → `s` | method | System default config | Anyone |
 | `SetSystemDefault(s)` | method | Save the system default | Admin (polkit `auth_admin`) |
-| `ScrollStarted()` | signal | Scroll mode turned on (marker appears) | — |
-| `ScrollStopped()` | signal | Scroll mode turned off (marker disappears) | — |
-| `Velocity(dd)` | signal, *phase 2* | Current scroll direction/speed (~30 Hz) for a directional marker | — |
+| `ScrollStarted()` | signal | Scroll mode turned on | — |
+| `ScrollStopped()` | signal | Scroll mode turned off | — |
+| `Output` | property `s`, read-only | `extension` or `wheel`: which output the next scroll mode will use (§4.7) | Anyone |
+
+The velocity stream does not go over D-Bus. It goes over the output socket (§4.7.1), which is lower latency, carries no broadcast, and needs no D-Bus library in the service's hot path.
 
 polkit actions:
 
@@ -263,17 +316,41 @@ polkit actions:
 
 A D-Bus policy file in `/usr/share/dbus-1/system.d/` lets only the `buttery-smooth` account own the name and lets everyone call it and receive its signals; polkit makes the actual decision.
 
-## 7. Marker extension — repo `Buttery-Smooth-Scroll-Marker`
+## 7. GNOME Shell extension — repo `Buttery-Smooth-Scroll-Marker`
+
+The repo keeps its name. The extension now also does the smooth scrolling, not just the marker.
 
 - UUID: `buttery-smooth-scroll-marker@technologyservices.dev`
-- Subscribes to the service's signals on the **system bus** and only listens.
-- On `ScrollStarted`: read the pointer position (`global.get_pointer()`) and add a non-reactive `St.Icon` to the top UI layer at that point. Because the cursor is frozen, that is exactly 0,0.
-- On `ScrollStopped`: remove it.
-- With fast user switching, a background user's GNOME Shell may receive the signals too; anything it draws is never shown, so this is harmless.
+
+**Connection**
+- Connects to the output socket (§4.7.1) with `Gio.SocketClient` and replies `output 1` to `hello 1`.
+- While the socket is missing, it watches `/run/buttery-smooth/` (or `/run`, until that exists) with `Gio.FileMonitor` (inotify) and connects when the socket appears. No polling, no timers.
+- If the connection drops, it acts as if it had received `stop` (§4.10), then watches again.
+
+**Smooth scrolling**
+- In `enable()` it creates one virtual pointer with `Clutter.get_default_backend().get_default_seat().create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE)`. In `disable()` it releases it.
+- While the velocity is non-zero, a `Clutter.Timeline` attached to `global.stage` runs on the display's frame clock. Its `new-frame` handler:
+  - takes `dt` from `GLib.get_monotonic_time()` since the previous frame, capped at 50 ms after a stall;
+  - adds `v × dt` to a per-axis remainder;
+  - sends the remainder rounded toward zero to a multiple of 1/256 px (the Wayland `wl_fixed` resolution), keeping the rest, with `notify_scroll_continuous(time_us, dx, dy, Clutter.ScrollSource.FINGER, Clutter.ScrollFinishFlags.NONE)`;
+  - sends nothing on a frame where both rounded values are 0. That is how very slow speeds (≈1 px/s) still move, in 1/256 px steps, instead of being lost to rounding.
+- When the velocity becomes 0, the timeline stops, so there are no wakeups. After **250 ms** with no movement, the extension sends one `notify_scroll_continuous(time, 0, 0, FINGER, HORIZONTAL | VERTICAL)` to end the scroll gesture.
+  - Apps start a kinetic "fling" at the end of a finger scroll, based on the speed just before it. After 250 ms without movement that speed is 0, so the page stops dead, as on Windows.
+  - If the velocity becomes non-zero again within the 250 ms, the same gesture simply continues.
+- `stop` and a disconnect do the same as velocity 0 and also remove the marker.
+- Finger scrolling goes to the surface under the pointer. The cursor is frozen at the origin, so that is the window where scroll mode started.
+- Verified with a spike on GNOME 50 (headless shell plus a GTK4 probe): GTK received it as touchpad scrolling in pixel units; the amounts matched the requested px/s; steps were even every frame; there was no fling after stop.
+
+**Marker**
+- On `start`: read the pointer position (`global.get_pointer()`) and add a non-reactive `St.Icon` to the top UI layer at that point. Because the cursor is frozen, that is exactly 0,0.
+- On `stop` or disconnect: remove it.
+- Later: arrows for the current direction, from the `v` lines it already receives.
+
+**General**
+- With fast user switching, a background user's extension stays connected but receives nothing (§4.7.1).
 - No spawned processes and no binaries, so it stays simple for extensions.gnome.org review.
 - Initial `metadata.json`: `"shell-version": ["50"]` (Ubuntu 26.04 LTS).
-- Maintenance: Ubuntu 26.04 LTS stays on GNOME 50, so the reference platform needs no changes until the next LTS. To support newer GNOME releases (March/September), test and add each version to `shell-version`. Never claim support for future versions.
-- Phase 2: listen to `Velocity` and show arrows for the current direction.
+- Maintenance: Ubuntu 26.04 LTS stays on GNOME 50, so the reference platform needs no changes until the next LTS. To support newer GNOME releases (March/September), test and add each version to `shell-version`. Never claim support for future versions. The Clutter virtual-device and frame-clock APIs used here are internal to GNOME Shell and may change between releases.
 
 ## 8. Packaging (later)
 
@@ -314,7 +391,7 @@ Standard Ubuntu locations; the package owns everything under `/usr`.
 | Service, phase 1 | Run straight from the repo with `sudo` |
 | Hand-installed udev rules, phase 2 | `/etc/udev/rules.d/` (the admin location, so it never collides with the package) |
 | Hand-installed systemd unit, phase 2 | `/etc/systemd/system/` |
-| Marker extension | Symlink the repo to `~/.local/share/gnome-shell/extensions/buttery-smooth-scroll-marker@technologyservices.dev` (log out and back in to reload) |
+| GNOME Shell extension | Symlink the repo to `~/.local/share/gnome-shell/extensions/buttery-smooth-scroll-marker@technologyservices.dev` (log out and back in to reload) |
 
 Remove the hand-installed files from `/etc` before installing the `.deb`, so the packaged versions take effect.
 
@@ -333,23 +410,30 @@ Remove the hand-installed files from `/etc` before installing the `.deb`, so the
 ## 10. Phases
 
 1. **Service prototype**: CLI + config, no GUI. Tune the feel and defaults, and measure against the resource budget (§4.11). During development it can run with `sudo` before the account, udev rules and policy files exist.
-   - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run | --passthrough] [--list-devices] [-v | -vv]`.
-   - Logging: state changes by default; `-v` adds offset/velocity lines (~10 per second while scrolling, always on in dry run); `-vv` adds every input event.
+   - Run from the repo: `sudo python3 -m buttery_smooth [--config FILE] [--device NAME|PATH|vvvv:pppp] [--timeout SECONDS] [--dry-run] [--wheel] [--list-devices] [-v]`.
    - Config comes from `--config` (default: `config/default.toml` in the repo) and is reloaded on `SIGHUP`. `--device` overrides the config's `devices` list.
    - `--dry-run` reads and logs events, state changes and computed velocities without grabbing or emitting anything.
-   - `--passthrough` grabs the mouse and forwards every event untouched (the feature is treated as disabled), to check that the virtual mouse feels identical to the real one.
+   - **Smooth output** is part of Phase 1, because the feel can't be tuned without it: the output socket (§4.7.1) in the service, and the extension's connection and smooth-scrolling parts (§7) in `Buttery-Smooth-Scroll-Marker`. The wheel fallback stays, and `--wheel` forces it for comparison.
    - D-Bus, polkit, the system account, udev rules, logind and "Only with Ctrl held" come in later phases.
 2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching.
 3. **Settings app**.
-4. **Marker extension**.
+4. **Extension completion**: the marker, the settings-app status (§5.4), and submission to extensions.gnome.org.
 5. **Packaging + README**.
-6. **Later**: directional marker; a Rust rewrite of the service if the budget demands it; a proposal to libinput/GNOME for autoscroll as a built-in scroll method.
+6. **Later**: directional arrows on the marker; a Rust rewrite of the service if the budget demands it; a proposal to libinput/GNOME for autoscroll as a built-in scroll method.
 
 ## 11. Open items
 
 - "Only with Ctrl held" needs keyboard state. Options: drop it; read only modifier keys; or have the extension report it.
 - Test smooth scrolling in Firefox, Chromium, GTK4, Qt 6, LibreOffice, and an XWayland app.
-- Behavior with several mice connected at once. Phase 1: one virtual device and one independent scroll state per real mouse; revisit when the D-Bus `Active` property (a single value) arrives.
+- ~~Behavior with several mice connected at once~~ → decided: one system-wide scroll mode that every mouse controls (§4.4); one virtual device per mouse.
+- Smooth output, to check on the desktop:
+  - the 250 ms end-of-gesture delay (does any app still fling?);
+  - Firefox's elastic overscroll (rubber-banding) at the top and bottom of a page, because Firefox sees touchpad scrolling;
+  - the default `max_speed` in px/s;
+  - `PX_PER_NOTCH` for the wheel fallback;
+  - with mouse natural scrolling on, confirm that the extension's output is not flipped (§4.6).
+- Several GNOME sessions of the same user at once (rare): only the most recent connection gets output.
+- ~~Notched feel with hi-res wheel output~~ → decided: smooth output as finger scrolling through the GNOME Shell extension, with the wheel as fallback (§3, §4.7).
 - ~~Permission model for uinput~~ → decided: dedicated system account and a sandboxed system service; no user access to uinput (§4.3).
 - ~~Target Ubuntu version~~ → decided: Ubuntu 26.04.1 LTS / GNOME 50.
 - ~~Single-user vs multi-user~~ → decided: multi-user, following the active session (§4.9).
