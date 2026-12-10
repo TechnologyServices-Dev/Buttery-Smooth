@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Buttery-Smooth (spec §4.3). Additive: GNOME's own access to the mouse
+# through logind is unchanged, and no user account gets anything.
+
+# /dev/uinput: only the service's group may create virtual devices.
+# static_node applies this to the node before the module is even loaded.
+# The ACL entry is needed too: when the node already has an ACL (logind's
+# uaccess, which e.g. Steam's rules ask for), MODE only sets the ACL mask
+# and the owning group keeps whatever access it had, possibly none.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", GROUP="buttery-smooth", MODE="0660", \
+  RUN+="/usr/bin/setfacl -m g:buttery-smooth:rw $devnode"
+
+# Mice: an ACL entry for the service account. Not keyboards (including the
+# keyboard interface of a gaming mouse), touchpads, tablets, joysticks,
+# pointing sticks, or the service's own virtual mice.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", \
+  ENV{ID_INPUT_KEYBOARD}!="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_TABLET}!="1", \
+  ENV{ID_INPUT_JOYSTICK}!="1", ENV{ID_INPUT_POINTINGSTICK}!="1", \
+  ATTRS{name}!="Buttery-Smooth:*", \
+  RUN+="/usr/bin/setfacl -m u:buttery-smooth:rw $devnode"

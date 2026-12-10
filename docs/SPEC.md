@@ -2,7 +2,7 @@
 
 Windows-style middle-click autoscroll for Linux.
 
-Status: draft v0.9 — 2026-12-08 (admin installs once; extension enabled for every user)
+Status: draft v0.10 — 2026-12-09 (Phase 2: starts at boot as a sandboxed system service)
 
 **Reference platform:** Ubuntu 26.04.1 LTS — GNOME 50 (Wayland-only), Linux kernel 7.0, Python 3.14. The kernel's hi-res wheel events (`REL_*_HI_RES`) have been in the kernel since 5.0, so the service has no special kernel requirements.
 
@@ -58,7 +58,8 @@ Why the extension is needed for true smoothness: apps handle **wheel** scrolling
 ### 4.1 Language and runtime
 - Python 3 prototype using `python-evdev` (reading devices, uinput) and `pyudev` (hotplug), both from Ubuntu's own packages (`python3-evdev`, `python3-pyudev`), with no pip and no virtualenv. Can be rewritten in Rust later if it misses the resource budget (§4.11); the settings app stays Python either way.
 - Runs as a **system service** (`buttery-smooth.service`) under a dedicated system account `buttery-smooth`, **not root**. The account is created by the package via `systemd-sysusers`.
-- `Type=notify` with the systemd watchdog (§4.10).
+- `Type=notify` with the systemd watchdog (§4.10). It starts at boot (`WantedBy=multi-user.target`), before anyone logs in.
+- Logs go to the journal (`journalctl -u buttery-smooth`); under systemd the service leaves timestamps to the journal.
 
 ### 4.2 Device handling
 - Finds pointer devices (`ID_INPUT_MOUSE=1`) via udev, both at startup and on hotplug. A node is skipped if it also has any of `ID_INPUT_TOUCHPAD`, `ID_INPUT_KEYBOARD`, `ID_INPUT_TABLET`, `ID_INPUT_JOYSTICK` or `ID_INPUT_POINTINGSTICK`, or if it is one of our own virtual devices (name starts with `Buttery-Smooth:`). Consequence: a mouse whose single event node also reports as a keyboard is not supported, because grabbing it would grab keys.
@@ -68,17 +69,22 @@ Why the extension is needed for true smoothness: apps handle **wheel** scrolling
 - **Idle:** every event is forwarded untouched, so the mouse feels unchanged.
 - **Scroll mode:** relative motion (`REL_X/REL_Y`) is *not* forwarded, which freezes the cursor. Motion goes into the offset instead. The virtual device always advertises `REL_WHEEL`, `REL_WHEEL_HI_RES`, `REL_HWHEEL` and `REL_HWHEEL_HI_RES`, so it can forward the real wheel and emit the wheel fallback (§4.7.2).
 - Only mouse interfaces are grabbed. Keyboards, including keyboard interfaces on gaming mice, are never opened.
+- **No mouse:** the service keeps running and waits for one to be plugged in; it never exits for that.
+  - Under systemd, a mouse it may not open yet (udev hasn't applied the rule from §4.3 yet, e.g. early at boot) is skipped with a warning, and picked up from its udev event once the rule has run. Run by hand without `sudo`, the same error stops the service with "run with sudo".
 
 ### 4.3 Permissions and sandboxing
 - **udev rules** (additive; GNOME's own access to the mouse through logind is unchanged):
-  - `/dev/uinput`: owned by group `buttery-smooth`, mode `0660`. User accounts get no access.
-  - Mouse event nodes (`ID_INPUT_MOUSE=="1"`): an ACL entry for the `buttery-smooth` account. Keyboards are not included.
+  - `/dev/uinput`: owned by group `buttery-smooth`, mode `0660` (with `static_node=uinput`, so this holds before the module is loaded), plus an ACL entry for that group. The ACL entry matters when the node already has an ACL (logind's `uaccess`, which e.g. Steam's udev rules ask for): then the mode only sets the ACL mask, and the owning group may still have no access. User accounts get no access from us.
+  - The service never opens its own virtual mice's event nodes (python-evdev's reader on a new uinput device is skipped), so they need no ACL.
+  - Mouse event nodes (`ID_INPUT_MOUSE=="1"`): an ACL entry for the `buttery-smooth` account, added with `setfacl`. The same nodes §4.2 skips get none: keyboards, touchpads, tablets, joysticks, pointing sticks and our own virtual mice.
 - **systemd hardening** in the unit:
   - `User=buttery-smooth`, `NoNewPrivileges=yes`, empty `CapabilityBoundingSet=`
   - `DeviceAllow=` limited to `/dev/uinput` and input event devices; `DevicePolicy=closed`
   - `ProtectSystem=strict`, `ProtectHome=yes`, `StateDirectory=buttery-smooth`, `RuntimeDirectory=buttery-smooth` (output socket, §4.7.1), `PrivateTmp=yes`
-  - `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (netlink for udev hotplug)
-  - `SystemCallFilter=@system-service`
+  - `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (netlink for udev hotplug) and `IPAddressDeny=any`
+    - **Not** `PrivateNetwork=yes`: udev announces hotplug over netlink in the host's network namespace, so a private namespace would never see a mouse being plugged in. With only `AF_UNIX` and `AF_NETLINK` sockets allowed, the service still can't open a network connection.
+  - `SystemCallFilter=@system-service`, `SystemCallArchitectures=native`, `ProtectKernelTunables/Modules/Logs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`
+    - `MemoryDenyWriteExecute=yes` is left off for now: the active-user code (§4.9) loads libsystemd through Python's `ctypes`, which can need writable-and-executable memory in some cases. To try once the service has run under the sandbox for a while (§11).
 - Result: even if the service had a bug, it couldn't reach the network, the user's home directory or keyboards, and no user program can use uinput to inject keystrokes.
 
 ### 4.4 Scroll mode state machine
@@ -173,7 +179,9 @@ The service only sends **velocity changes**. The extension does the emitting, in
   - A change right after the previous message waits on a one-shot timer for the rest of that `1/rate_hz` interval, so the latest value always arrives.
   - Nothing is sent while the mouse is still, so the service has no wakeups in scroll mode while the velocity is constant.
 - **Write failure or a full socket buffer:** the connection is dropped, which counts as a disconnect (switch to the wheel fallback). A stuck extension can never block the service.
-- **Phase 1** (run with `sudo`, no system account): the service creates `/run/buttery-smooth/` itself and accepts only the UID in `SUDO_UID`. It removes the socket on exit.
+- **Who may connect:** only the active user on `seat0` (§4.9), checked with `SO_PEERCRED`. When the active user changes, the allowed UID changes with it. At the login screen only GDM's own user is accepted, which has no extension, so the wheel fallback is used.
+- Under systemd, `RuntimeDirectory=buttery-smooth` (mode `0755`) creates `/run/buttery-smooth/` and removes it when the service stops.
+- **Run by hand** with `sudo` (development): the service creates `/run/buttery-smooth/` itself and removes the socket on exit. It still follows the active user; only if libsystemd can't be loaded does it fall back to the UID in `SUDO_UID`.
 
 #### 4.7.2 Wheel fallback
 
@@ -190,7 +198,8 @@ The service only sends **velocity changes**. The extension does the emitting, in
 ### 4.8 Config storage
 - The service cannot read home directories (`ProtectHome=yes`), so settings are stored by the service itself:
   - **System default:** `/etc/buttery-smooth/config.toml` (shipped by the package; used at the login screen and for users with no saved settings).
-  - **Per user:** `/var/lib/buttery-smooth/users/<uid>.toml`, created on the user's first change.
+  - **Per user:** `/var/lib/buttery-smooth/users/<uid>.toml`, created on the user's first change. The service finds the folder through `$STATE_DIRECTORY`, set by `StateDirectory=`.
+  - `SIGHUP` re-reads the active user's file, or the system default if they have none, so a file saved since is picked up.
 - The settings app and CLI never touch these files directly. They read and write through D-Bus (`GetConfig` / `SetConfig`, §6), and the service validates every value (types, ranges) before saving.
 - TOML is read with Python's built-in `tomllib`; writing uses `python3-tomli-w` from Ubuntu's packages.
 
@@ -229,9 +238,11 @@ Defaults are starting points to tune during the prototype. `max_speed = 15000` p
 - An invalid file is rejected as a whole and the previous config stays in effect.
 
 ### 4.9 Multi-user
-- The service follows the **active graphical session on `seat0`** using systemd-logind's D-Bus signals (event-driven, no polling).
+- The service follows the **active session on `seat0`** using libsystemd's public sd-login API (`sd_seat_get_active`, and `sd_login_monitor` for change notifications), loaded through Python's `ctypes`. It is event-driven: one file descriptor in the main loop that becomes readable only when seats or sessions change.
+  - Not logind's D-Bus signals: that would need a D-Bus library, and the only Python dependencies allowed are `python3-evdev` and `python3-pyudev` (§4.1). libsystemd is part of every Ubuntu system.
+  - Not by reading `/run/systemd/seats/`: systemd documents those files as private.
 - When the active user changes (login, logout, fast user switching), the service ends scroll mode and loads that user's config, or the system default if they have none. It also switches the extension output to that user's connection, if any (§4.7.1).
-- At the login screen (no active user), the system default applies.
+- At the login screen, GDM's own user is the active one. It has no saved settings, so the system default applies. With nobody active at all (rare), the system default also applies and no extension may connect.
 - SSH and other remote sessions are ignored; only the person at the screen matters.
 
 ### 4.10 Failure safety
@@ -363,7 +374,10 @@ The repo keeps its name. The extension now also does the smooth scrolling, not j
   - File: the smallest one with at least that many pixels (32 px file at 1080p, 64 px at 2160p, the 64 px file scaled down at 1440p), so it is sharp on every screen. Verified headless: 32 px at 1920 × 1080 and 64 px at 3840 × 2160, both at 100%.
   - Not reactive, so it is never picked: scroll events and clicks still reach the window underneath. Verified headless: with the marker directly under the pointer, the app received the full scroll amount.
   - While it is shown, `global.compositor.disable_unredirect()` keeps it visible over fullscreen apps (video, games) that would otherwise bypass compositing.
-- On `stop`, a disconnect, or Shell UI taking the pointer (`end`): remove it and re-enable unredirection.
+- **The pointer is hidden while the marker shows**, with Mutter's counted `inhibit_cursor_visibility()` / `uninhibit_cursor_visibility()` (from `global.backend.get_cursor_tracker()`). GNOME Shell's magnifier and lock screen hide it the same way, so they never fight over visibility.
+  - **Unfocus is inhibited at the same time** (`seat.inhibit_unfocus()` / `uninhibit_unfocus()` on the Clutter seat). Without it, Mutter takes the pointer focus away from the window under a hidden pointer, and our scroll events would reach no app at all. Verified headless: with hiding alone a test app received no scroll events; with both, it received them all.
+- On `stop`, a disconnect, Shell UI taking the pointer (`end`), or `disable()`: remove the marker, show the pointer again, and re-enable unredirection. That covers every way scroll mode ends, because each of them reaches the extension as one of these four.
+  - Verified headless: the pointer was hidden during scroll mode and visible again after a service `stop`, a Shell grab, a service crash, and the extension being disabled mid-scroll.
 - Shown only with extension output. With the wheel fallback (`--wheel`, or the extension connecting after scroll mode started), the service sends the extension nothing, so there is no marker.
 - Later: arrows for the current direction, from the `v` lines it already receives.
 
@@ -389,7 +403,7 @@ No third repo: each repo packages itself, and both packages come from one PPA.
 | Package | Built from | Contains |
 |---|---|---|
 | `buttery-smooth` | `Buttery-Smooth/debian/` | Service, CLI and settings app (Python); `buttery-smooth.service` (system unit with hardening and watchdog); `sysusers.d` entry for the `buttery-smooth` account and group; udev rules (uinput group, mouse ACLs); D-Bus system policy and polkit files; `/etc/buttery-smooth/config.toml` (system default); `.desktop` file and icon. **`Recommends: gnome-shell-extension-buttery-smooth`**, so apt installs the extension by default |
-| `gnome-shell-extension-buttery-smooth` | `Buttery-Smooth-Scroll-Marker/debian/` | The extension, installed **system-wide**; the login item and its helper (§8.3). `Depends:` on `gnome-shell` for the versions listed in `metadata.json`'s `shell-version` |
+| `gnome-shell-extension-buttery-smooth` | `Buttery-Smooth-Scroll-Marker/debian/` | The extension, installed **system-wide**; the login item and its helper (§8.3); the Firefox default (§8.6). `Depends:` on `gnome-shell` for the versions listed in `metadata.json`'s `shell-version` |
 
 - Dependencies come only from Ubuntu's own repositories: `python3-evdev`, `python3-pyudev`, `python3-tomli-w`, `python3-gi` and libadwaita.
 - The extension can also be published on extensions.gnome.org for people who install it themselves. A copy installed that way, in a user's home folder, takes precedence over the system-wide one; the UUID is the same.
@@ -425,7 +439,7 @@ No third repo: each repo packages itself, and both packages come from one PPA.
 
 GNOME keeps the enabled-extensions list per user. A package can't write it at install time (no user session), and the system-wide alternatives don't work (§11). So the extension package ships a login item that runs in each user's session:
 
-- `/etc/xdg/autostart/dev.technologyservices.ButterySmooth.EnableExtension.desktop`: `OnlyShowIn=GNOME;` (matches Ubuntu's `ubuntu:GNOME`), `NoDisplay=true`, and runs the helper below. GNOME Shell is already running by then, so it has found the system-wide extension.
+- `/etc/xdg/autostart/dev.technologyservices.ButterySmooth.EnableExtension.desktop`: `OnlyShowIn=GNOME;` (matches Ubuntu's `ubuntu:GNOME`), `NoDisplay=true`, and runs the helper below. It must **not** set `X-GNOME-Autostart-Phase`: GNOME 50's gnome-session skips items that do. GNOME Shell is already running by then, so it has found the system-wide extension.
 - Helper `/usr/libexec/gnome-shell-extension-buttery-smooth/enable-once` (POSIX shell):
   - If `${XDG_STATE_HOME:-~/.local/state}/buttery-smooth/extension-enabled` exists, it exits. It acts **once per user**, so a user who deliberately turns the extension off keeps it off, and still gets the wheel fallback.
   - Otherwise it runs `gnome-extensions enable buttery-smooth-scroll-marker@technologyservices.dev`. On success it writes the marker file. On failure it writes no marker and tries again at the next login. The failure is logged to the journal: for example, the shell didn't know the extension yet, or an admin locked the setting.
@@ -456,6 +470,7 @@ Standard Ubuntu locations; the packages own everything under `/usr`.
 | Login item | `/etc/xdg/autostart/dev.technologyservices.ButterySmooth.EnableExtension.desktop` |
 | Login-item helper | `/usr/libexec/gnome-shell-extension-buttery-smooth/enable-once` |
 | apt hook for the final log-out-and-in message | `/etc/apt/apt.conf.d/99buttery-smooth` |
+| Firefox default (§8.6) | `/etc/firefox/defaults/pref/buttery-smooth.js` (from `data/firefox/buttery-smooth.js` in the extension repo) |
 | Per-user marker (written by the helper) | `~/.local/state/buttery-smooth/extension-enabled` |
 
 ### 8.5 Development layout
@@ -478,9 +493,28 @@ What `install.sh` puts where. It uses the admin locations (`/etc`, `/usr/local`)
 | System default config | `/etc/buttery-smooth/config.toml` (kept if it already exists) |
 | GNOME Shell extension | `/usr/local/share/gnome-shell/extensions/<uuid>/`: a **copy**, not a symlink, because other users can't read your home folder |
 | Login item and helper | `/etc/xdg/autostart/` and `/usr/local/libexec/buttery-smooth/` |
+| Firefox default (§8.6) | `/etc/firefox/defaults/pref/buttery-smooth.js`: there is no `/usr/local` equivalent, so `--uninstall` removes it again |
+| App icons | `/usr/local/share/icons/hicolor/<size>/apps/` |
+
+- The service executable is `/usr/local/lib/buttery-smooth/buttery-smoothd`, a small launcher for the copied `buttery_smooth` package. The unit comes from `data/systemd/buttery-smooth.service.in` with that path filled in.
+- `install.sh` checks for `python3-evdev`, `python3-pyudev` and `setfacl` first, and refuses to run while a copy started by hand (`sudo python3 -m buttery_smooth`) is still running, because that copy holds the mouse and the output socket.
+- Running it again after a `git pull` updates everything and restarts the service.
+- `--uninstall` keeps the `buttery-smooth` account, `/var/lib/buttery-smooth/` and `/etc/buttery-smooth/config.toml`.
 
 - Remove a phase-1 `~/.local/share/gnome-shell/extensions/` symlink before testing `install.sh`, or your home copy shadows the system-wide one.
 - Run `sudo ./install.sh --uninstall` before installing the `.deb`, so the packaged versions take effect.
+
+### 8.6 Firefox: no stretching past page edges
+
+Firefox stretches a page past its top and bottom edges ("elastic overscroll") for touchpad scrolling, and the extension's smooth output is touchpad (finger) scrolling (§4.7.1). Only Firefox knows where a page ends, so neither the service nor the extension can prevent it. Chrome on Linux doesn't stretch.
+
+- The extension package installs a system-wide Firefox default, `/etc/firefox/defaults/pref/buttery-smooth.js`, containing `pref("apz.overscroll.enabled", false);`. Firefox on Linux loads `defaults/pref/*.js` from `/etc/firefox`, and Ubuntu's Firefox snap has read access to `/etc/firefox`.
+  - Verified on the reference machine with the Firefox snap 161: after a restart, `about:config` showed the default `false`, and autoscroll stopped dead at the top of a page.
+- It is a **default, not a lock**. A user who sets the preference in `about:config` keeps their own value, and anyone can turn the stretch back on there.
+- Trade-off: it also turns off the stretch for real touchpad scrolling in Firefox, for every user.
+- It ships with the extension package, because the problem only occurs with the extension's output. An admin who skips the extension leaves Firefox unchanged.
+- Firefox's enterprise policy file (`/etc/firefox/policies/policies.json`) can't be used for this: its `Preferences` policy doesn't allow `apz.` preferences.
+- A Flatpak Firefox can't see the host's `/etc/firefox`, so it is not covered. The README tells those users how to set it in `about:config`.
 
 ## 9. Licensing
 
@@ -503,7 +537,8 @@ What `install.sh` puts where. It uses the admin locations (`/etc`, `/usr/local`)
    - **Smooth output** is part of Phase 1, because the feel can't be tuned without it: the output socket (§4.7.1) in the service, and the extension's connection, smooth-scrolling and Shell-UI parts (§7) in `Buttery-Smooth-Scroll-Marker`. The wheel fallback stays, and `--wheel` forces it for comparison.
    - The **origin marker** (§7) is also part of Phase 1.
    - D-Bus, polkit, the system account, udev rules, logind and "Only with Ctrl held" come in later phases.
-2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching, and `install.sh` (§8.5). `install.sh` sets a machine up the way the packages will, including the system-wide extension and the login item, so the admin-installs-once flow is tested from Phase 2 on.
+2. **Service hardening**: system account, udev rules, systemd unit with watchdog, D-Bus/polkit, multi-user switching, and `install.sh` (§8.5).
+   - Done first, so the service starts on its own: the account, udev rules, the sandboxed unit with watchdog, following the active user with per-user config files, and `install.sh`. D-Bus and polkit follow. `install.sh` sets a machine up the way the packages will, including the system-wide extension and the login item, so the admin-installs-once flow is tested from Phase 2 on.
 3. **Settings app**.
 4. **Extension completion**: the settings-app status (§5.4), and submission to extensions.gnome.org.
 5. **Packaging + README**: the two packages and the PPA (§8.1), the login item and helper (§8.3), and the README, including the locked-dconf note for managed machines.
@@ -516,17 +551,18 @@ What `install.sh` puts where. It uses the admin locations (`/etc`, `/usr/local`)
 - ~~Behavior with several mice connected at once~~ → decided: one system-wide scroll mode that every mouse controls (§4.4); one virtual device per mouse.
 - Smooth output, to check on the desktop:
   - the 250 ms end-of-gesture delay (does any app still fling?);
-  - Firefox's elastic overscroll at the top and bottom of a page, because Firefox sees touchpad scrolling. Observed: the page stretches past its end while you push and springs back when you stop. Only Firefox knows where the page ends, so the service can't prevent it; `apz.overscroll.enabled = false` in `about:config` turns it off;
   - sideways scrolling at a page's left or right edge in browsers, which may count as a Back/Forward swipe (Firefox: `widget.disable-swipe-tracker`);
   - the default `max_speed` in px/s;
   - `PX_PER_NOTCH` for the wheel fallback;
   - with mouse natural scrolling on, confirm that the extension's output is not flipped (§4.6);
   - wheel fallback without the extension: Shell UI that takes the pointer (Alt+Tab, overview) also receives the wheel fallback's events, and nothing reports it. A known limit of the fallback.
 - Several GNOME sessions of the same user at once (rare): only the most recent connection gets output.
+- Try `MemoryDenyWriteExecute=yes` in the unit (§4.3).
 - ~~Enabling the extension for every user~~ → decided: the package installs it system-wide and a login item turns it on once per user (§8.3). Rejected:
   - adding it to Ubuntu's session-mode list (`/usr/share/gnome-shell/modes/ubuntu.json`), which belongs to Ubuntu and would be overwritten or replace Ubuntu's list;
   - a dconf default for `enabled-extensions`, ignored for every user whose list was ever changed (on Ubuntu, effectively everyone);
   - locking that key, which would stop users managing their other extensions.
+- ~~Firefox stretches past the top and bottom of pages~~ → decided: the extension package installs a system-wide Firefox default that turns elastic overscroll off (§8.6).
 - ~~A third repo for the installer~~ → decided: no; each repo builds its own package, served from one PPA (§8.1).
 - ~~Notched feel with hi-res wheel output~~ → decided: smooth output as finger scrolling through the GNOME Shell extension, with the wheel as fallback (§3, §4.7).
 - ~~Permission model for uinput~~ → decided: dedicated system account and a sandboxed system service; no user access to uinput (§4.3).

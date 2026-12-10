@@ -43,8 +43,18 @@ def virtual_name(real_name: str) -> str:
 def create_virtual(device):
     """Create the uinput twin of an evdev.InputDevice."""
     from evdev import UInput
+
+    class WriteOnlyUInput(UInput):
+        # After creating the device, UInput opens a reader on its new
+        # /dev/input/eventN, retrying for up to 2 s while that fails. We never
+        # read our own twin, and the service account deliberately has no
+        # access to it (spec §4.3), so skip that. evdev documents `device`
+        # as None when the node can't be opened.
+        def _find_device(self, fd):
+            return None
+
     info = device.info
-    return UInput(
+    return WriteOnlyUInput(
         events=build_capabilities(device.capabilities()),
         name=virtual_name(device.name),
         vendor=info.vendor,

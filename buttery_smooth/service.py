@@ -9,7 +9,11 @@ mouse is still, nothing wakes the process.
 
 There is one scroll mode for the whole system (spec §4.4). When it starts,
 the output is chosen: the GNOME Shell extension if one is connected for
-the allowed user, else the wheel fallback through the owner mouse's twin.
+the active user, else the wheel fallback through the owner mouse's twin.
+
+Run by systemd (spec §4.1, §4.9, §4.10): it reports readiness and pings the
+watchdog from this loop, follows the active user on seat0 (output socket
+and per-user config), and waits for a mouse rather than exiting.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from .codes import (
 from .config import Config, ConfigError, load
 from .devices import HotplugMonitor, MouseInfo, matches, scan
 from .engine import Engine
+from .sdnotify import Notifier
 from .output import (
     Client, OutputServer, VelocityThrottle, parse_end, start_line, stop_line, velocity_line,
 )
@@ -63,11 +68,18 @@ def read_timer(fd: int) -> int:
         return 0
 
 
-def output_uid() -> int:
-    """The user whose extension may receive output. Phase 1 runs under sudo,
-    so that's the user who ran sudo (spec §4.7.1)."""
+def fallback_uid() -> int:
+    """Without sd-login, the user who ran sudo (or ourselves)."""
     sudo_uid = os.environ.get("SUDO_UID", "")
     return int(sudo_uid) if sudo_uid.isdigit() else os.getuid()
+
+
+def user_config_path(state_dir: Path | None, uid: int | None) -> Path | None:
+    """A user's own config (spec §4.8), if they have one."""
+    if state_dir is None or uid is None:
+        return None
+    path = state_dir / "users" / f"{uid}.toml"
+    return path if path.is_file() else None
 
 
 class Mouse:
@@ -84,10 +96,6 @@ class Mouse:
             if grab:
                 # Create the twin before grabbing: if this fails, nothing is grabbed.
                 self.uinput = vdev.create_virtual(self.device)
-                # UInput keeps a reader open on its own device; we never read it.
-                if self.uinput.device is not None:
-                    self.uinput.device.close()
-                    self.uinput.device = None
         except BaseException:
             self.device.close()
             raise
@@ -132,7 +140,11 @@ class Service:
                  dry_run: bool, timeout: float | None, passthrough: bool = False,
                  verbose: int = 0, wheel_only: bool = False):
         self.cfg = cfg
-        self.config_path = config_path
+        self.config_path = config_path          # the config in use now
+        self.system_config_path = config_path   # used when the user has none
+        # systemd's StateDirectory=: per-user configs live in users/<uid>.toml.
+        state = os.environ.get("STATE_DIRECTORY", "").split(":")[0]
+        self.state_dir = Path(state) if state else None
         self.device_override = device_override
         self.dry_run = dry_run
         self.passthrough = passthrough and not dry_run
@@ -156,6 +168,11 @@ class Service:
         self.ticks = 0
         self.sent = [0, 0, 0, 0]  # wheel hi-res, wheel notches, hwheel hi-res, hwheel notches
         self.last_vlog = 0.0
+        # systemd integration and the active user.
+        self.notifier = Notifier()
+        self.watchdog_timer = -1
+        self.seat = None
+        self.active_uid: int | None = None
 
     # ---- device selection -------------------------------------------------
 
@@ -173,7 +190,15 @@ class Service:
     def _add_mouse(self, info: MouseInfo) -> None:
         if info.devnode in self.mice:
             return
-        mouse = Mouse(info, grab=not self.dry_run)
+        try:
+            mouse = Mouse(info, grab=not self.dry_run)
+        except PermissionError:
+            if not self.notifier.enabled:
+                raise   # run by hand without sudo: main() says so
+            # Under systemd: udev hasn't applied our rule to it yet. Its udev
+            # event, once the rule has run, brings it back here.
+            log.warning("%s: no permission yet; waiting for udev", info.describe())
+            return
         self.mice[info.devnode] = mouse
         self.sel.register(mouse.device.fd, selectors.EVENT_READ, lambda m=mouse: self._on_mouse(m))
         if self.dry_run:
@@ -212,6 +237,11 @@ class Service:
         self._report_changes()
         mouse.close()
         log.info("released %s (%s)", mouse.info.describe(), why)
+
+    def _status_text(self) -> str:
+        """For `systemctl status`."""
+        n = len(self.mice)
+        return "waiting for a mouse" if n == 0 else f"{n} mouse" if n == 1 else f"{n} mice"
 
     def _sync_devices(self, context) -> None:
         wanted = {i.devnode: i for i in scan(context) if self._wanted(i)}
@@ -382,30 +412,77 @@ class Service:
 
     # ---- reload and signals -----------------------------------------------
 
-    def _reload(self, context) -> None:
-        if self.config_path is None:
-            log.info("SIGHUP: no config file in use; keeping built-in defaults")
-            return
+    def _apply_config(self, path: Path | None, why: str, context=None) -> bool:
+        """Load `path` and make it the config in use. On error the previous
+        config stays (spec §4.8)."""
+        if path is None:
+            log.info("%s: no config file in use; keeping built-in defaults", why)
+            return False
         try:
-            cfg, warnings = load(self.config_path)
+            cfg, warnings = load(path)
         except ConfigError as e:
-            log.error("SIGHUP: %s: %s; keeping the previous config", self.config_path, e)
-            return
+            log.error("%s: %s: %s; keeping the previous config", why, path, e)
+            return False
         for w in warnings:
             log.warning("config: %s", w)
         self.cfg = cfg
+        self.config_path = path
         self.engine.set_config(self._engine_cfg())
         self._report_changes()
         self.throttle.interval = 1.0 / cfg.rate_hz
-        self._sync_devices(context)
-        log.info("SIGHUP: reloaded %s", self.config_path)
+        if context is not None:
+            self._sync_devices(context)
+        log.info("%s: using %s", why, path)
+        return True
+
+    def _config_for(self, uid: int | None) -> Path | None:
+        """The active user's own settings, or the system default (spec §4.8, §4.9)."""
+        return user_config_path(self.state_dir, uid) or self.system_config_path
+
+    def _reload(self, context) -> None:
+        # Re-resolve: the user may have saved their own settings since.
+        path = self._config_for(self.active_uid) if self.state_dir else self.config_path
+        self._apply_config(path, "SIGHUP", context)
+
+    # ---- active user (spec §4.9) ------------------------------------------
+
+    def _open_seat(self) -> None:
+        from .seat import SeatWatcher
+        try:
+            self.seat = SeatWatcher()
+        except OSError as e:
+            uid = fallback_uid()
+            log.warning("cannot follow the active user (%s); output goes to uid %d", e, uid)
+            self.active_uid = uid
+            return
+        self.sel.register(self.seat.fileno(), selectors.EVENT_READ, self._on_seat)
+        self._set_active_user(self.seat.active_uid(), initial=True)
+
+    def _on_seat(self) -> None:
+        self.seat.drain()
+        uid = self.seat.active_uid()
+        if uid != self.active_uid:
+            self._set_active_user(uid)
+
+    def _set_active_user(self, uid: int | None, initial: bool = False) -> None:
+        self.active_uid = uid
+        log.info("active user on seat0: %s", "nobody" if uid is None else f"uid {uid}")
+        if not initial and self.engine.active:
+            self.engine.stop("the active user changed")
+            self._report_changes()
+        if self.server is not None:
+            self.server.allowed_uid = -1 if uid is None else uid
+        if self.state_dir is not None:
+            path = self._config_for(uid)
+            if path != self.config_path or not initial:
+                self._apply_config(path, "active user changed")
 
     # ---- main loop --------------------------------------------------------
 
     def _open_output(self) -> None:
         if self.dry_run or self.passthrough or self.wheel_only:
             return
-        uid = output_uid()
+        uid = -1 if self.active_uid is None else self.active_uid
         server = OutputServer(self.sel, uid, self._on_output_lost, on_line=self._on_output_line)
         try:
             server.open()
@@ -413,11 +490,21 @@ class Service:
             log.warning("extension output unavailable (%s); using the wheel fallback", e)
             return
         self.server = server
-        log.info("output socket %s: waiting for the GNOME Shell extension (uid %d)",
-                 server.path, uid)
-        if uid == 0:
-            log.warning("output socket only accepts uid 0 (not run through sudo?); "
-                        "the extension will get no output")
+        log.info("output socket %s: waiting for the GNOME Shell extension", server.path)
+
+    def _start_watchdog(self) -> None:
+        interval = self.notifier.watchdog_interval
+        if interval is None:
+            return
+        # Pinged from this loop, not a thread: a stuck loop stops the pings
+        # and systemd restarts the service (spec §4.10).
+        self.watchdog_timer = new_timer()
+        os.timerfd_settime(self.watchdog_timer, initial=interval, interval=interval)
+        self.sel.register(self.watchdog_timer, selectors.EVENT_READ, self._on_watchdog)
+
+    def _on_watchdog(self) -> None:
+        read_timer(self.watchdog_timer)
+        self.notifier.watchdog()
 
     def run(self) -> int:
         import pyudev
@@ -448,11 +535,15 @@ class Service:
             monitor = HotplugMonitor(context)
             self.sel.register(monitor.fileno(), selectors.EVENT_READ,
                               lambda: self._on_hotplug(monitor))
+            if not self.dry_run:
+                self._open_seat()
             self._open_output()
             self._sync_devices(context)
             if not self.mice:
-                log.error("no matching mouse found; see --list-devices")
-                return 1
+                # A service must outlive a missing mouse: hotplug adds it later.
+                log.warning("no matching mouse yet; waiting for one (see --list-devices)")
+            self._start_watchdog()
+            self.notifier.ready(self._status_text())
 
             deadline = None if self.timeout is None else time.monotonic() + self.timeout
             log.info("running; press Ctrl+C to stop%s",
@@ -477,13 +568,17 @@ class Service:
 
     def _shutdown(self, old_wakeup, old_handlers, wake_r, wake_w) -> None:
         steps = [
+            self.notifier.stopping,
             lambda: (self.engine.stop("shutdown"), self._report_changes()),
             *[lambda d=d: self._remove_mouse(d, "shutdown") for d in list(self.mice)],
             lambda: self.server is not None and self.server.close(),
             lambda: signal.set_wakeup_fd(old_wakeup),
             *[lambda s=s, h=h: signal.signal(s, h) for s, h in old_handlers.items()],
             self.sel.close,
-            *[lambda fd=fd: fd >= 0 and os.close(fd) for fd in (self.wheel_timer, self.push_timer)],
+            *[lambda fd=fd: fd >= 0 and os.close(fd)
+              for fd in (self.wheel_timer, self.push_timer, self.watchdog_timer)],
+            lambda: self.seat is not None and self.seat.close(),
+            self.notifier.close,
             wake_r.close,
             wake_w.close,
         ]
@@ -500,3 +595,4 @@ class Service:
             elif info is not None and self._wanted(info):
                 log.info("hotplug: %s", info.describe())
                 self._add_mouse(info)
+        self.notifier.status(self._status_text())

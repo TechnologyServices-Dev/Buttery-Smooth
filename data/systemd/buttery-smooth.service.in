@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Buttery-Smooth system service (spec §4.1, §4.3, §4.10, §4.11).
+# @EXECUTABLE@ is filled in by install.sh or the package.
+
+[Unit]
+Description=Buttery-Smooth middle-click autoscroll
+Documentation=https://github.com/TechnologyServices-Dev/Buttery-Smooth
+After=systemd-udevd.service systemd-udev-trigger.service systemd-logind.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=@EXECUTABLE@ --config /etc/buttery-smooth/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+User=buttery-smooth
+Group=buttery-smooth
+
+# Failure safety: a stuck main loop stops the pings and gets restarted.
+WatchdogSec=3
+Restart=on-failure
+RestartSec=1
+Nice=-5
+
+# Sandbox: only uinput and input event devices; no network, no home dirs.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+DeviceAllow=char-input rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=buttery-smooth
+RuntimeDirectory=buttery-smooth
+RuntimeDirectoryMode=0755
+# AF_NETLINK for udev hotplug; PrivateNetwork= would hide udev's events.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

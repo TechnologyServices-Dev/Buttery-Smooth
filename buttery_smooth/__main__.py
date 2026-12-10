@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -78,9 +79,12 @@ def list_devices(cfg: Config, device_override: str | None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # Under systemd the journal timestamps every line itself.
+    under_journal = bool(os.environ.get("JOURNAL_STREAM"))
     logging.basicConfig(
         level=logging.DEBUG if args.verbose >= 2 else logging.INFO,
-        format="%(asctime)s.%(msecs)03d %(levelname)-7s %(message)s",
+        format=("%(levelname)-7s %(message)s" if under_journal
+                else "%(asctime)s.%(msecs)03d %(levelname)-7s %(message)s"),
         datefmt="%H:%M:%S",
     )
     try:
